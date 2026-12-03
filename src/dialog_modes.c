@@ -26,7 +26,7 @@
 
 #define BOX_W  796     /* the screen less the top bar's margins: nothing of the strip shows at the sides */
 #define COL_W  ((BOX_W - 4) / 2)
-#define ROW_H  37
+#define ROW_H  33
 #define HEAD_H 38
 #define HINT_H 28
 #define BOX_Y  (TOP_BAR_STD_H + 4)
@@ -67,11 +67,12 @@ static const struct {
     {"WeFax", "", ACTION_APP_WEFAX, -1, "image"},
     {"NavTex", "", ACTION_APP_NAVTEX, -1, "navtex"},
     {"RADE", "FreeDV", ACTION_APP_FREEDV, -1, "text"},
+    {"YSF", "Internet", ACTION_APP_YSF, -1, "dmr"},
 };
 
 #define MODES_N ((int)(sizeof(modes) / sizeof(modes[0])))
 
-/* 80 + 333 = 413 with 2 x 7 rows of 37: stays clear of the buttons (BOARD_DISP_H - BUTTONS_H_MAX = 418). */
+/* 80 + 338 = 418 with 2 x 8 rows of 33: stays clear of the buttons (BOARD_DISP_H - BUTTONS_H_MAX = 418). */
 _Static_assert(BOX_Y + BOX_H <= BOARD_DISP_H - BUTTONS_H_MAX, "Modes menu overlaps the buttons");
 _Static_assert(BOX_Y + T_BOX_H <= BOARD_DISP_H - BUTTONS_H_MAX, "Modes grid overlaps the buttons");
 

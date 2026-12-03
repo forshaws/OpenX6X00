@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+# YSF for the YSF app (APP > Modes > YSF, src/dialog_ysf.c): the radio links to a YSF reflector over the internet as a
+# YSF gateway or hotspot does, and streams YSFD packets to the reflector's UDP port. Nothing here touches the radio's
+# RF: it never keys the radio.
+#
+# FIRST VERSION. What it sends is the network protocol alone, as the reflector (g4klx's YSFReflector, and the ones
+# built on it) needs to see it:
+#   YSFP + callsign (10)      the link and its keepalive, every 5 s; the reflector answers YSFP + its name (10)
+#   YSFU + callsign (10)      the unlink
+#   YSFD (155 bytes)          YSFD, the gateway's callsign (10), the source callsign (10), the destination (10, "ALL"),
+#                             a frame counter byte (the counter in bits 7..1, bit 0 set on the last frame), 120 bytes
+#                             of the frame: the sync (5), the FICH (25) and five voice channels (90)
+# The 120 bytes are a placeholder for now: the sync, and zeros for the rest. A YSF radio or hotspot on the reflector
+# sees a stream from this callsign (the reflector's dashboard shows it) but does not decode speech from it: that
+# needs the FICH (Golay and CRC, convolution, interleave) and an AMBE+2 voice encoder, which come next. frame() is
+# where they go.
+#
+# Two ways to reach the reflector, MODE= in ysf.conf:
+#   MODE=ysf    the YSF packets above, straight to the reflector (placeholder frames, no speech)
+#   MODE=usrp   audio to a DVSwitch Analog_Bridge as USRP packets: it encodes the speech (AMBE+2, the md380 emulator
+#               or a hardware vocoder) and its MMDVM_Bridge puts it on YSF. The radio sends and receives 8 kHz PCM,
+#               20 ms (160 samples) a packet: a 32-byte header ("USRP", then seq, memory, keyup, talkgroup, type,
+#               mpxid and reserved as big-endian 32-bit numbers) and 320 bytes of 16-bit samples; a header alone with
+#               keyup 0 ends the transmission. USRP has no login and no encryption: keep it on a private network
+#               (the radio's Tailscale), never open to the internet.
+#
+# Use a reflector of your own, or a test one. The settings name none: a station must choose where it transmits.
+#
+# The GUI starts it when the app connects and ends it when the app closes; nothing starts it at boot:
+#   x6100-ysf run CALLSIGN    links and stays linked until its stdin ends (the end unlinks it)
+#   x6100-ysf test CALLSIGN   links and unlinks: one line, "ok <reflector name>" or "error <reason>"
+#   x6100-ysf ambe            asks the AMBE-3000 pen on the USB host port for its product ID, then exits:
+#                             "ambe ok <product> <device> <baud>" or "ambe error <reason>" (to the GUI, or printed in a terminal)
+#
+# run: stdin and stdout are one SOCK_SEQPACKET socket from the GUI, a record each, text lines (no newline):
+# from the GUI:
+#   tx test                   a test stream of 3 s to the reflector
+#   tx stop                   the stream ends now
+# to the GUI:
+#   state connecting          linking
+#   state online <name> <host> <port>    linked: the reflector's name
+#   state retry <s> <reason>  not reached or lost: trying again
+#   error <reason>            given up (no settings): it exits
+#   call <callsign> <dest>    a station starts on the reflector
+#   end <callsign> <seconds>  it ended
+#   tx start | tx end <seconds> | tx refused <reason>
+#
+# The settings (a file on the DATA partition, for now by hand; the web page's YSF page comes later):
+#   /mnt/ysf/ysf.conf    HOST=reflector.example.org   PORT=42000   DEST=ALL
+#                        MODE=usrp: HOST= and PORT= are the Analog_Bridge's address and its USRP rxPort (it listens
+#                        there, 34001 by default); USRP_RX_PORT= is where the radio listens (32001), the Analog_Bridge's
+#                        USRP address= and txPort= must name the radio's address and that port
+import glob
+import math
+import os
+import select
+import socket
+import struct
+import stat
+import subprocess
+import sys
+import termios
+import time
+
+CONF = os.path.join(os.environ.get("X6100_YSF_DIR", "/mnt/ysf"), "ysf.conf")
+POLL_S = 5.0              # the keepalive
+LOST_S = 30.0             # no answer for this long: not linked any more
+RX_GAP_S = 1.5            # no YSFD for this long: the station's over is over
+FRAME_S = 0.1             # one YSF frame is 100 ms
+TEST_S = 3.0
+SYNC = bytes([0xD4, 0x71, 0xC9, 0x63, 0x4D])
+YSFD_LEN = 155
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, file=sys.stderr, flush=True)
+
+
+TEST = False
+
+
+def to_gui(line):
+    if TEST:
+        return
+    try:
+        os.write(1, line.encode("utf-8", "replace"))
+    except OSError:
+        pass
+
+
+def pad10(text):
+    return text.encode("ascii", "replace")[:10].ljust(10, b" ")
+
+
+def clean_call(text):
+    keep = "".join(c for c in text.upper() if c.isalnum() or c in "/-")
+    return keep[:10]
+
+
+def read_conf():
+    conf = {"HOST": "", "PORT": "42000", "DEST": "ALL", "MODE": "ysf", "USRP_RX_PORT": "32001"}
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            for line in f:
+                key, sep, val = line.strip().partition("=")
+                if sep and key in conf:
+                    conf[key] = val.strip()
+    except OSError:
+        pass
+    return conf
+
+
+def frame(call, dest, n, end, voice=None):
+    """One YSFD packet. voice: the 90 bytes of the five voice channels, None until the vocoder is here"""
+    payload = bytearray(120)
+    payload[0:5] = SYNC
+    # payload[5:30] the FICH, payload[30:120] the voice channels: placeholders for now
+    if voice:
+        payload[30:120] = voice[:90]
+    return (b"YSFD" + pad10(call) + pad10(call) + pad10(dest) + bytes([((n & 0x7F) << 1) | (1 if end else 0)]) +
+            bytes(payload))
+
+
+class Link:
+    def __init__(self, call, conf):
+        self.call = call
+        self.dest = clean_call(conf["DEST"]) or "ALL"
+        self.host = conf["HOST"]
+        self.port = int(conf["PORT"])
+        self.addr = None
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        self.online = False
+        self.name = ""
+        self.next_poll = 0.0
+        self.last_answer = 0.0
+        self.since = time.monotonic()
+        self.rx_call = None
+        self.rx_start = 0.0
+        self.rx_last = 0.0
+        self.tx = False
+        self.tx_n = 0
+        self.tx_start = 0.0
+        self.tx_until = 0.0
+        self.tx_next = 0.0
+
+    def resolve(self):
+        try:
+            self.addr = (socket.gethostbyname(self.host), self.port)
+            return True
+        except OSError:
+            return False
+
+    def send(self, data):
+        try:
+            self.sock.sendto(data, self.addr)
+        except OSError as e:
+            log("send: %s" % e)
+
+    def poll(self, now):
+        if now >= self.next_poll:
+            self.send(b"YSFP" + pad10(self.call))
+            self.next_poll = now + POLL_S
+
+    def unlink(self):
+        if self.addr:
+            self.send(b"YSFU" + pad10(self.call))
+
+    def rx(self, now):
+        while True:
+            try:
+                data, src = self.sock.recvfrom(512)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            if src != self.addr:
+                continue
+            if data[:4] == b"YSFP" and len(data) >= 14:
+                name = data[4:14].decode("ascii", "replace").strip()
+                self.last_answer = now
+                if not self.online:
+                    self.online = True
+                    self.name = name
+                    to_gui("state online %s %s %d" % (name or "-", self.host, self.port))
+                    log("linked to %s (%s)" % (name, self.addr))
+            elif data[:4] == b"YSFD" and len(data) == YSFD_LEN and not self.tx:
+                who = data[14:24].decode("ascii", "replace").strip() or "?"
+                dest = data[24:34].decode("ascii", "replace").strip() or "?"
+                if self.rx_call != who:
+                    if self.rx_call:
+                        self.rx_over(now)
+                    self.rx_call, self.rx_start = who, now
+                    to_gui("call %s %s" % (who, dest))
+                self.rx_last = now
+                if data[34] & 1:
+                    self.rx_over(now)
+
+    def rx_over(self, now):
+        if self.rx_call:
+            to_gui("end %s %d" % (self.rx_call, round(self.rx_last - self.rx_start)))
+        self.rx_call = None
+
+    def tx_begin(self, now, seconds):
+        if not self.online:
+            to_gui("tx refused not linked")
+            return
+        if self.tx:
+            return
+        self.tx, self.tx_n, self.tx_start = True, 0, now
+        self.tx_until, self.tx_next = now + seconds, now
+        to_gui("tx start")
+        log("tx start")
+
+    def tx_end(self, now):
+        if not self.tx:
+            return
+        self.send(frame(self.call, self.dest, self.tx_n, True))     # the last frame: bit 0 set
+        self.tx = False
+        to_gui("tx end %d" % round(now - self.tx_start))
+        log("tx end")
+
+    def tick(self, now):
+        if self.tx and now >= self.tx_next:
+            if now >= self.tx_until:
+                self.tx_end(now)
+            else:
+                self.send(frame(self.call, self.dest, self.tx_n, False))
+                self.tx_n += 1
+                self.tx_next += FRAME_S
+        if self.rx_call and now - self.rx_last > RX_GAP_S:
+            self.rx_over(now)
+        if self.online and now - self.last_answer > LOST_S:
+            self.online = False
+            self.tx = False
+            to_gui("state retry 5 the reflector does not answer")
+            self.since = now
+
+
+class UsrpLink:
+    """The same interface as Link, over USRP to an Analog_Bridge (the header's note has the packet)"""
+
+    def __init__(self, call, conf):
+        self.call = call
+        self.host = conf["HOST"]
+        self.port = int(conf["PORT"] if conf["PORT"] != "42000" else "34001")
+        self.rx_port = int(conf["USRP_RX_PORT"])
+        self.addr = None
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        self.sock.bind(("0.0.0.0", self.rx_port))
+        self.online = True              # no login in USRP: the tone test shows whether the chain works
+        self.name = "USRP"
+        self.since = time.monotonic()
+        self.rx_call = None
+        self.rx_start = self.rx_last = 0.0
+        self.tx = False
+        self.seq = 0
+        self.tx_n = 0
+        self.tx_start = self.tx_until = self.tx_next = 0.0
+
+    def resolve(self):
+        try:
+            self.addr = (socket.gethostbyname(self.host), self.port)
+            return True
+        except OSError:
+            return False
+
+    def packet(self, keyup, pcm=b""):
+        self.seq += 1
+        return b"USRP" + struct.pack(">IIIIIII", self.seq, 0, 1 if keyup else 0, 0, 0, 0, 0) + pcm
+
+    def send(self, data):
+        try:
+            self.sock.sendto(data, self.addr)
+        except OSError as e:
+            log("send: %s" % e)
+
+    def poll(self, now):
+        pass
+
+    def unlink(self):
+        pass
+
+    def rx(self, now):
+        while True:
+            try:
+                data, src = self.sock.recvfrom(1024)
+            except (BlockingIOError, InterruptedError, OSError):
+                return
+            if data[:4] != b"USRP" or len(data) < 32 or self.tx:
+                continue
+            keyup = struct.unpack(">I", data[12:16])[0]
+            kind = struct.unpack("<I", data[20:24])[0]      # voice is 0 in either byte order
+            if kind != 0:
+                continue
+            if keyup:
+                if not self.rx_call:
+                    self.rx_call, self.rx_start = "REMOTE", now
+                    to_gui("call REMOTE ALL")
+                self.rx_last = now
+            else:
+                self.rx_over(now)
+
+    def rx_over(self, now):
+        if self.rx_call:
+            to_gui("end %s %d" % (self.rx_call, round(self.rx_last - self.rx_start)))
+        self.rx_call = None
+
+    def tx_begin(self, now, seconds):
+        if self.tx:
+            return
+        self.tx, self.tx_n, self.tx_start = True, 0, now
+        self.tx_until, self.tx_next = now + seconds, now
+        to_gui("tx start")
+        log("tx start (usrp tone)")
+
+    def tx_end(self, now):
+        if not self.tx:
+            return
+        self.send(self.packet(False))
+        self.tx = False
+        to_gui("tx end %d" % round(now - self.tx_start))
+        log("tx end")
+
+    def tone(self):
+        # a 1 kHz test tone, 160 samples of 8 kHz audio, the phase carried on from packet to packet
+        base = self.tx_n * 160
+        return struct.pack("<160h", *[int(8000 * math.sin(2 * math.pi * 1000 * (base + i) / 8000)) for i in range(160)])
+
+    def tick(self, now):
+        while self.tx and now >= self.tx_next:
+            if now >= self.tx_until:
+                self.tx_end(now)
+                break
+            self.send(self.packet(True, self.tone()))
+            self.tx_n += 1
+            self.tx_next += 0.02            # 20 ms a packet
+        if self.rx_call and now - self.rx_last > RX_GAP_S:
+            self.rx_over(now)
+
+
+def run(call, test):
+    conf = read_conf()
+    if not conf["HOST"]:
+        to_gui("error no reflector set: HOST= in " + CONF)
+        if test:
+            print("error no reflector set: HOST= in " + CONF)
+        return 1
+    try:
+        link = UsrpLink(call, conf) if conf["MODE"].lower() == "usrp" else Link(call, conf)
+    except (ValueError, OSError) as e:
+        to_gui("error settings in %s: %s" % (CONF, e))
+        return 1
+    to_gui("state connecting")
+    now = time.monotonic()
+    while not link.resolve():
+        if time.monotonic() - now > 30:
+            to_gui("error cannot find " + conf["HOST"])
+            return 1
+        time.sleep(1)
+    last_try = time.monotonic()
+    if link.online:         # USRP: no login to wait for
+        to_gui("state online %s %s %d" % (link.name, link.host, link.port))
+    while True:
+        now = time.monotonic()
+        link.poll(now)
+        link.rx(now)
+        link.tick(now)
+        if not link.online and now - last_try > 20:
+            to_gui("state retry 5 no answer from the reflector")
+            last_try = now
+        if test and link.online:
+            print("ok " + link.name)
+            link.unlink()
+            return 0
+        if test and now - link.since > 15:
+            print("error no answer from the reflector")
+            link.unlink()
+            return 1
+        r, _, _ = select.select([] if test else [0], [], [], 0.02)
+        if not r:
+            continue
+        try:
+            rec = os.read(0, 512)
+        except OSError:
+            rec = b""
+        if not rec:             # the GUI closed: unlink and go
+            link.tx_end(time.monotonic())
+            link.unlink()
+            return 0
+        text = rec.decode("utf-8", "replace").strip()
+        if text == "tx test":
+            link.tx_begin(time.monotonic(), TEST_S)
+        elif text == "tx stop":
+            link.tx_end(time.monotonic())
+
+
+def ambe_say(line):
+    if TEST:
+        print(line)
+    else:
+        to_gui(line)
+
+
+def ambe_ask(dev, baud):
+    """Sends the AMBE-3000 'product ID' request; returns the product name or None"""
+    fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        a = termios.tcgetattr(fd)
+        a[0] = 0                        # iflag
+        a[1] = 0                        # oflag
+        a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        a[3] = 0                        # lflag: raw
+        a[4] = a[5] = baud
+        a[6][termios.VMIN] = 0
+        a[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, a)
+        termios.tcflush(fd, termios.TCIOFLUSH)
+        os.write(fd, bytes([0x61, 0x00, 0x01, 0x00, 0x30]))     # start, length 1, control, PKT_PRODID
+        got = b""
+        end = time.monotonic() + 1.0
+        while time.monotonic() < end:
+            r, _, _ = select.select([fd], [], [], 0.1)
+            if r:
+                got += os.read(fd, 64)
+                if len(got) >= 4 and len(got) >= 4 + (got[1] << 8 | got[2]):
+                    break
+        if len(got) >= 6 and got[0] == 0x61 and got[4] == 0x30:
+            return got[5:4 + (got[1] << 8 | got[2])].split(b"\0")[0].decode("ascii", "replace")
+        return None
+    finally:
+        os.close(fd)
+
+
+def ambe():
+    devs = sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
+    if not devs:                        # the driver may be a module: load it and wait a moment
+        try:
+            subprocess.run(["modprobe", "ftdi_sio"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        for _ in range(30):
+            devs = sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
+            if devs:
+                break
+            time.sleep(0.1)
+    if not devs:
+        ambe_say("ambe error no pen found (no /dev/ttyUSB0): plug it in the USB host port")
+        return 1
+    for dev in devs:
+        for baud, bname in ((termios.B460800, 460800), (termios.B230400, 230400)):
+            try:
+                prod = ambe_ask(dev, baud)
+            except OSError as e:
+                ambe_say("ambe error %s: %s" % (dev, e.strerror))
+                continue
+            if prod:
+                ambe_say("ambe ok %s %s %d" % (prod, dev, bname))
+                return 0
+    ambe_say("ambe error %s found but no AMBE answer" % devs[0])
+    return 1
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in ("run", "test", "ambe"):
+        print("usage: x6100-ysf run|test CALLSIGN | ambe", file=sys.stderr)
+        return 2
+    global TEST
+    TEST = sys.argv[1] == "test"
+    if sys.argv[1] == "ambe":
+        TEST = not stat.S_ISSOCK(os.fstat(0).st_mode)     # not the GUI socket (a terminal): print
+        return ambe()
+    if len(sys.argv) < 3:
+        print("usage: x6100-ysf run|test CALLSIGN | ambe", file=sys.stderr)
+        return 2
+    call = clean_call(sys.argv[2])
+    if not call:
+        to_gui("error set your callsign first")
+        return 2
+    return run(call, sys.argv[1] == "test")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
