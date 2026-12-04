@@ -107,14 +107,12 @@ static void s_line(char *text) {
         snprintf(call_dest, sizeof(call_dest), "%.15s", c);
         snprintf(st.dest, sizeof(st.dest), "%s", call_dest);
         pthread_mutex_unlock(&st_lock);
-        ysf_voice_reset();
-        vnet_set_talker(true);
+        ysf_voice_reset();      /* no vnet_set_talker: the link would claim the speaker and cut ysf_voice, a listener */
         return;
     } else if (sscanf(text, "end %15s %d", a, &s) == 2) {
         st.talking = false;
         heard_add(a, s < 0 ? 0 : (unsigned)s);
         pthread_mutex_unlock(&st_lock);
-        vnet_set_talker(false);
         return;
     } else if (!strcmp(text, "tx start")) {
         st.tx_on = true;

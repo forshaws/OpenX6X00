@@ -328,9 +328,10 @@ def put_voice(frame, ch, bits49):
 
 
 # ---- TX: the AMBE-3000 pen. Packet interface: 0x61, length (2 bytes, without the type byte), type (0 control,
-# 1 channel, 2 speech), fields. The rate is set with PKT_RATEP (0x0A, six 16-bit words): DMR's 3600 bps with 2450 of
-# voice, the frame that pen72_to_49 reads. RATEP= in ysf.conf (24 hex digits) overrides it ----
-RATEP_DMR = bytes.fromhex("043107540000000000000048")
+# 1 channel, 2 speech), fields. The rate is set with PKT_RATET (0x09), index 33: DMR's 3600 bps with 2450 of
+# voice, the frame that pen72_to_49 reads (checked on a ThumbDV: its frames pass word_ok). RATEP= in ysf.conf
+# (24 hex digits, PKT_RATEP 0x0A) sets the rate by words instead ----
+RATET_DMR = 33
 PEN_DEVS = tuple(os.environ.get("X6100_YSF_PEN", "/dev/ttyUSB*:/dev/ttyACM*").split(":"))
 
 
@@ -428,12 +429,13 @@ class Pen:
             raise OSError("no vocoder pen found (USB host port)")
         self.dev, self.baud, self.prod = found
         self.fd = pen_open(self.dev, self.baud)
-        ratep = RATEP_DMR
-        if conf.get("RATEP"):
-            ratep = bytes.fromhex(conf["RATEP"])
+        ratep = bytes.fromhex(conf["RATEP"]) if conf.get("RATEP") else None
         os.write(self.fd, bytes([0x61, 0x00, 0x01, 0x00, 0x33]))                  # PKT_RESET
         pen_read(self.fd, 1.0)                                                     # PKT_READY, if it says
-        os.write(self.fd, bytes([0x61, 0x00, 13, 0x00, 0x0A]) + ratep)             # PKT_RATEP
+        if ratep:
+            os.write(self.fd, bytes([0x61, 0x00, 13, 0x00, 0x0A]) + ratep)         # PKT_RATEP, from ysf.conf
+        else:
+            os.write(self.fd, bytes([0x61, 0x00, 0x02, 0x00, 0x09, RATET_DMR]))    # PKT_RATET: DMR 3600x2450
         if not pen_read(self.fd, 1.0):
             raise OSError("the pen does not take the rate")
         os.write(self.fd, bytes([0x61, 0x00, 0x02, 0x00, 0x0B, 0x07]))             # PKT_INIT: encoder and decoder
