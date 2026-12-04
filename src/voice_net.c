@@ -445,7 +445,7 @@ static void ring_clear(void) {
     pthread_mutex_unlock(&ring_lock);
 }
 
-#define P(a, f) param_i_get(*(a)->f)
+#define P(a, f) ((a)->f ? param_i_get(*(a)->f) : 0)   /* an app without that setting: off */
 
 static void link_cfg(const vnet_app_t *a, vlink_cfg_t *c) {
     c->to_rf        = P(a, to_rf);

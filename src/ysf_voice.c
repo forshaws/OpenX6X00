@@ -1,0 +1,235 @@
+/*
+ * ysf_voice.c - YSF receive audio
+ *
+ * The helper (x6100-ysf) takes the five voice channels out of a YSFD packet and sends the 49 AMBE+2 bits of each. They
+ * are decoded here with mbelib (the DMR app's decoder) and played through audio_listen_*, the way the DMR app plays.
+ */
+#include "ysf_voice.h"
+
+#include "audio.h"
+#include "olivia_resamp.h"
+#include "radio.h"
+#include "util.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "mbelib.h"
+
+#define RATE        8000
+#define FRAME_PCM   160
+#define PACKET_PCM  (5 * FRAME_PCM)
+#define QUEUE       64
+#define TAIL_MS     1000
+#define QUIET_MS    1000
+#define STALL_MS    3000
+#define GAP_MS      1000        /* no voice for this long: the talker is over */
+#define OPEN_AGAIN_MS 5000
+#define GAIN_START  7.0f
+#define GAIN_MAX    50.0f
+#define PEAK_WANT   11000.0f
+#define GAIN_RISE   0.05f
+#define UV_QUALITY  3
+#define USER        AUDIO_USER_DMR      /* the DMR app's claim: both are mbelib listeners, one at a time */
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  cond = PTHREAD_COND_INITIALIZER;
+static uint8_t         queue[QUEUE][YSF_VOICE_BYTES];
+static int             q_head, q_count;
+static bool            reset_req;
+static pthread_t       thread;
+static bool            thread_live;
+static atomic_bool     running;
+static atomic_int      level;           /* 0..100 */
+
+static bool keep_listening(void) {
+    return atomic_load(&running) && radio_get_state() == RADIO_RX && !radio_get_modem() && !radio_get_ptt();
+}
+
+typedef struct {
+    mbe_parms       cur, prev, prev_enh;
+    float           gain;
+    olivia_resamp_t rs;
+    float           in[PACKET_PCM];
+    float          *out;
+    int16_t        *out16;
+    int             out_max;
+    bool            open;
+    uint64_t        last_voice, open_again;
+} player_t;
+
+static void dec_reset(player_t *p) {
+    mbe_initMbeParms(&p->cur, &p->prev, &p->prev_enh);
+    p->gain = GAIN_START;
+}
+
+static void cut_off(player_t *p) {
+    audio_listen_end(USER);
+    p->open = false;
+}
+
+static void call_over(player_t *p) {
+    if (!p->open) return;
+    int n = AUDIO_PLAY_RATE * TAIL_MS / 1000;
+
+    memset(p->out16, 0, sizeof(int16_t) * (size_t)p->out_max);
+    while (n > 0) {
+        int k = n < p->out_max ? n : p->out_max;
+
+        if (audio_listen_play(USER, p->out16, (size_t)k, keep_listening, STALL_MS) != 0) break;
+        n -= k;
+    }
+    audio_listen_end(USER);
+    p->open = false;
+}
+
+static void play(player_t *p, const uint8_t *rec) {
+    uint64_t now = get_time();
+
+    for (int f = 0; f < 5; f++) {
+        char  d[49], err_str[64];
+        float out[FRAME_PCM], peak = 0;
+        int   errs = 0, errs2 = 0;
+
+        for (int i = 0; i < 49; i++) d[i] = (rec[f * 7 + i / 8] >> (7 - (i & 7))) & 1;
+        mbe_processAmbe2450Dataf(out, &errs, &errs2, err_str, d, &p->cur, &p->prev, &p->prev_enh, UV_QUALITY);
+        for (int i = 0; i < FRAME_PCM; i++) {
+            float a = fabsf(out[i]);
+
+            if (a > peak) peak = a;
+        }
+        if (peak > 1.0f) {
+            float want = PEAK_WANT / peak;
+
+            if (want < p->gain) p->gain = want;
+            else p->gain += (want - p->gain) * GAIN_RISE;
+        }
+        if (p->gain > GAIN_MAX) p->gain = GAIN_MAX;
+        {
+            int lv = (int)(peak * p->gain / 32768.0f * 100.0f * 2.0f);
+
+            atomic_store(&level, lv > 100 ? 100 : lv);
+        }
+        for (int i = 0; i < FRAME_PCM; i++) {
+            float s = out[i] * p->gain;
+
+            p->in[f * FRAME_PCM + i] = (s > 32000.0f ? 32000.0f : s < -32000.0f ? -32000.0f : s) / 32768.0f;
+        }
+    }
+    p->last_voice = now;
+    if (!p->open) {
+        if (now < p->open_again || !keep_listening() || !audio_listen_resume(USER, QUIET_MS)) return;
+        if (audio_listen_open(USER) < 0) {
+            audio_listen_end(USER);
+            p->open_again = now + OPEN_AGAIN_MS;
+            return;
+        }
+        p->open = true;
+        olivia_resamp_reset(&p->rs);
+    }
+    int n = olivia_resamp_process(&p->rs, p->in, PACKET_PCM, p->out);
+
+    for (int i = 0; i < n; i++) {
+        float v = p->out[i] * 32767.0f;
+
+        p->out16[i] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
+    }
+    int res = audio_listen_play(USER, p->out16, (size_t)n, keep_listening, STALL_MS);
+
+    if (res == -1) cut_off(p);
+    else if (res < 0) {
+        cut_off(p);
+        p->open_again = now + OPEN_AGAIN_MS;
+    }
+}
+
+static void *player_fn(void *arg) {
+    player_t p = {0};
+    uint8_t  rec[YSF_VOICE_BYTES];
+
+    (void)arg;
+    dec_reset(&p);
+    if (olivia_resamp_init(&p.rs, RATE, AUDIO_PLAY_RATE) == 0) {
+        p.out_max = olivia_resamp_max_out(&p.rs, PACKET_PCM);
+        p.out     = malloc(sizeof(float) * (size_t)p.out_max);
+        p.out16   = malloc(sizeof(int16_t) * (size_t)p.out_max);
+    }
+    audio_listen_begin(USER);
+    while (p.out && p.out16 && atomic_load(&running)) {
+        struct timespec ts;
+        bool            have = false, rst;
+
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100 * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_mutex_lock(&lock);
+        if (!q_count && !reset_req) pthread_cond_timedwait(&cond, &lock, &ts);
+        rst       = reset_req;
+        reset_req = false;
+        if (q_count) {
+            memcpy(rec, queue[q_head], sizeof(rec));
+            q_head = (q_head + 1) % QUEUE;
+            q_count--;
+            have = true;
+        }
+        pthread_mutex_unlock(&lock);
+        if (rst) {
+            call_over(&p);
+            dec_reset(&p);
+        }
+        if (p.open && !keep_listening()) cut_off(&p);
+        else if (p.open && !have && get_time() - p.last_voice > GAP_MS) call_over(&p);
+        if (have) play(&p, rec);
+    }
+    if (p.open) cut_off(&p);
+    audio_listen_end(USER);
+    if (p.out) olivia_resamp_free(&p.rs);
+    free(p.out);
+    free(p.out16);
+    return NULL;
+}
+
+void ysf_voice_push(const uint8_t *rec) {
+    if (!thread_live) {
+        atomic_store(&running, true);
+        if (pthread_create(&thread, NULL, player_fn, NULL) != 0) return;
+        thread_live = true;
+    }
+    pthread_mutex_lock(&lock);
+    if (q_count < QUEUE) {
+        memcpy(queue[(q_head + q_count) % QUEUE], rec, YSF_VOICE_BYTES);
+        q_count++;
+    }
+    pthread_cond_signal(&cond);
+    pthread_mutex_unlock(&lock);
+}
+
+void ysf_voice_reset(void) {
+    pthread_mutex_lock(&lock);
+    reset_req = true;
+    pthread_cond_signal(&cond);
+    pthread_mutex_unlock(&lock);
+}
+
+void ysf_voice_stop(void) {
+    if (!thread_live) return;
+    atomic_store(&running, false);
+    pthread_mutex_lock(&lock);
+    pthread_cond_signal(&cond);
+    pthread_mutex_unlock(&lock);
+    pthread_join(thread, NULL);
+    thread_live = false;
+    q_count = q_head = 0;
+}
+
+int ysf_voice_level(void) {
+    return atomic_load(&level);
+}
