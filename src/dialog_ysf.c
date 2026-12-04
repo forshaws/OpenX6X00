@@ -7,8 +7,9 @@
  *  ysf.conf and sends the YSFD packets; this window only starts it, reads its lines and shows them. Nothing here
  *  keys the radio and nothing goes out over the air: the stream is on the internet alone.
  *
- *  Not yet: the voice. The stream is the protocol's packets with a placeholder frame (the helper's header says what
- *  is missing); the microphone, the vocoder and the speaker come next, and then the YSF-XTRA dashboard's layout.
+ *  The link runs in the internet voice apps' session (ysf.c, voice_net.c) as Zello's and SVXConnect's do: with this
+ *  window open the radio's PTT key talks on the reflector from the hand mic and never keys the radio. What the
+ *  reflector sends is decoded here (ysf_voice.c) and plays on the speaker. The AMBE pen test is the helper's own run.
  *
  *  The reflector is HOST= in ysf.conf (BOARD_DATA/ysf), the callsign is the radio's (Settings > General). Closing the
  *  window unlinks.
@@ -29,6 +30,8 @@
 #include "styles.h"
 #include "theme.h"
 #include "voice_focus.h"
+#include "ysf.h"
+#include "ysf_voice.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -52,18 +55,10 @@
 #define YSF_DIR    BOARD_DATA "/ysf"
 #define YSF_LOG    BOARD_DATA "/app_logs/ysf.txt"
 #define LOG_MAX    (256 * 1024)
-#define HEARD_MAX  6
 #define REAP_MS    3000     /* the helper unlinks and exits; after this it is killed */
 #define STATUS_MS  250
 
 extern char **environ;
-
-typedef enum { CONN_OFF, CONN_CONNECTING, CONN_ONLINE, CONN_RETRY, CONN_ERROR } conn_t;
-
-typedef struct {
-    char     call[16];
-    unsigned secs;
-} heard_t;
 
 static void construct_cb(lv_obj_t *parent);
 static void destruct_cb(void);
@@ -90,17 +85,13 @@ dialog_t *dialog_ysf = &dialog;
 
 /* ---------- the helper and what it says ---------- */
 
-static pid_t      pid = -1;             /* the helper, -1 none */
+static pid_t      pid = -1;             /* the AMBE pen test's helper, -1 none */
 static int        fd  = -1;             /* its socket */
 static pid_t      reaping = -1;         /* a helper told to end: waited for in the timer */
 static uint64_t   reap_since;
-static conn_t     conn;
-static char       why[112], name[48], where[96], talker[16];
 static char       ambe_msg[112];        /* the vocoder pen test result, kept across links */
-static bool       ambe_run;             /* the helper running is the pen test, not a link */
-static bool       talking, tx_on;
-static heard_t    heard[HEARD_MAX];
-static int        n_heard;
+static bool       ambe_run;             /* the helper running is the pen test */
+static ysf_status_t ys;                 /* the link, from the session */
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -109,53 +100,9 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-static void state_reset(void) {
-    conn = CONN_OFF;
-    why[0] = name[0] = where[0] = talker[0] = 0;
-    talking = tx_on = false;
-    n_heard = 0;
-}
-
-static void heard_add(const char *call, unsigned secs) {
-    if (n_heard < HEARD_MAX) n_heard++;
-    memmove(&heard[1], &heard[0], sizeof(heard[0]) * (size_t)(n_heard - 1));
-    snprintf(heard[0].call, sizeof(heard[0].call), "%s", call);
-    heard[0].secs = secs;
-}
-
-/* One line of the helper's (its header has them) */
+/* One line of the pen test helper's */
 static void line(char *text) {
-    char a[16], b[96], c[64];
-    int  port, s, n;
-
-    if (!strcmp(text, "state connecting")) {
-        conn = CONN_CONNECTING;
-    } else if (sscanf(text, "state online %47s %95s %d", name, b, &port) == 3) {
-        conn = CONN_ONLINE;
-        snprintf(where, sizeof(where), "%s:%d", b, port);
-    } else if (sscanf(text, "state retry %d %n", &s, &n) == 1) {
-        conn = CONN_RETRY;
-        snprintf(why, sizeof(why), "%s", text + n);
-        talking = tx_on = false;
-    } else if (!strncmp(text, "error ", 6)) {
-        conn = CONN_ERROR;
-        snprintf(why, sizeof(why), "%s", text + 6);
-    } else if (sscanf(text, "call %15s %63s", a, c) == 2) {
-        talking = true;
-        snprintf(talker, sizeof(talker), "%s", a);
-    } else if (sscanf(text, "end %15s %d", a, &s) == 2) {
-        talking = false;
-        heard_add(a, s < 0 ? 0 : (unsigned)s);
-    } else if (!strncmp(text, "ambe ", 5)) {
-        snprintf(ambe_msg, sizeof(ambe_msg), "%s", text + 5);
-    } else if (!strcmp(text, "tx start")) {
-        tx_on = true;
-    } else if (!strncmp(text, "tx end", 6)) {
-        tx_on = false;
-    } else if (!strncmp(text, "tx refused", 10)) {
-        tx_on = false;
-        msg_update_text_fmt("YSF: %s", _("link to a reflector first"));
-    }
+    if (!strncmp(text, "ambe ", 5)) snprintf(ambe_msg, sizeof(ambe_msg), "%s", text + 5);
 }
 
 static int open_log(posix_spawn_file_actions_t *fa) {
@@ -227,11 +174,9 @@ static bool launch(const char *mode) {
         close(sv[0]);
         return false;
     }
-    pid = p;
-    fd  = sv[0];
-    state_reset();
-    ambe_run = !strcmp(mode, "ambe");
-    conn     = ambe_run ? CONN_OFF : CONN_CONNECTING;
+    pid      = p;
+    fd       = sv[0];
+    ambe_run = true;
     return true;
 }
 
@@ -245,7 +190,6 @@ static void helper_end(void) {
     }
     pid      = -1;
     ambe_run = false;
-    state_reset();
 }
 
 static void reap_check(void) {
@@ -261,55 +205,104 @@ static void reap_check(void) {
 
 /* ---------- the window ---------- */
 
-static lv_obj_t   *head_lbl, *state_lbl, *talk_lbl, *heard_lbl;
+static lv_obj_t   *hdr_live, *hdr_call, *hdr_clock, *call_lbl, *box_lbl, *time_lbl, *lvl_bar, *pen_lbl, *last_lbl,
+                  *banner_name, *banner_right, *heard_hint, *heard_call, *heard_info;
+static int         heard_rows;
 static lv_timer_t *status_timer;
 static bool        was_on;
 static bool        was_tx;
 
 static const char *conn_label(void) {
-    return fd >= 0 && !ambe_run ? "Disconnect" : "Connect";
+    return ys.on ? "Disconnect" : "Connect";
 }
 
 static const char *test_label(void) {
-    return tx_on ? "Stop\ntest" : "Test\nstream";
+    return ys.tx_on ? "Stop\ntest" : "Test\nstream";
+}
+
+static void mmss(char *out, size_t n, unsigned secs) {
+    snprintf(out, n, "%02u:%02u", secs / 60 % 100, secs % 60);
+}
+
+static void hms(char *out, size_t n, time_t t) {
+    struct tm tm;
+
+    localtime_r(&t, &tm);
+    snprintf(out, n, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
 static void show(void) {
-    char buf[256];
+    char buf[256], a[16], b[16];
 
-    if (!head_lbl) return;
-    lv_label_set_text_fmt(head_lbl, "#%06x YSF#  #%06x %s#", theme_hex(TC_text_head), theme_hex(TC_text_dim),
-                          _("linked to a reflector over the internet, never on the air"));
-    switch (conn) {
-        case CONN_OFF:
-            snprintf(buf, sizeof(buf), "%s", _("Not linked. Connect to the reflector in ysf.conf"));
+    if (!call_lbl) return;
+    hms(buf, sizeof(buf), time(NULL));
+    lv_label_set_text(hdr_clock, buf);
+    lv_label_set_text(hdr_live, ys.conn == YSF_ONLINE ? "LIVE" : ys.conn == YSF_OFF ? "OFFLINE" : "...");
+    lv_label_set_text(hdr_call, params.callsign.x);
+
+    /* the big line: who talks, our own over, or the last station, dim */
+    const char *who = ys.tx_on ? params.callsign.x : ys.talking ? ys.talker : ys.n_heard ? ys.heard[0].call : "--";
+    bool        busy = ys.tx_on || ys.talking;
+
+    lv_label_set_text(call_lbl, who);
+    lv_obj_set_style_text_color(call_lbl, busy ? TC(text_value) : TC(text_mute), 0);
+    lv_label_set_text(box_lbl, ys.tx_on ? "TX" : ys.talking ? "BUSY" : ys.conn == YSF_ONLINE ? "IDLE" : "OFF");
+    lv_obj_set_style_text_color(box_lbl, ys.tx_on ? TC(err_strong) : busy ? TC(ok) : TC(text_dim), 0);
+    mmss(buf, sizeof(buf), busy ? ys.secs : ys.n_heard ? ys.heard[0].secs : 0);
+    lv_label_set_text(time_lbl, buf);
+    lv_obj_set_style_text_color(time_lbl, busy ? TC(text_value) : TC(text_mute), 0);
+
+    lv_bar_set_value(lvl_bar, ys.talking ? ysf_voice_level() : 0, LV_ANIM_OFF);
+    lv_label_set_text(pen_lbl, ambe_msg);
+
+    if (ys.n_heard) {
+        hms(a, sizeof(a), ys.heard[0].when);
+        snprintf(buf, sizeof(buf), "#%06x LAST# %s %s %s", theme_hex(TC_info), a, ys.heard[0].dest[0] ? "TO" : "",
+                 ys.heard[0].dest);
+    } else {
+        snprintf(buf, sizeof(buf), "#%06x LAST# --", theme_hex(TC_info));
+    }
+    lv_label_set_text(last_lbl, buf);
+
+    /* the banner: the reflector, or why not */
+    switch (ys.conn) {
+        case YSF_ONLINE:
+            lv_label_set_text(banner_name, ys.name);
+            lv_label_set_text(banner_right, ys.where);
             break;
-        case CONN_CONNECTING:
-            snprintf(buf, sizeof(buf), "%s", _("Linking..."));
+        case YSF_CONNECTING:
+            lv_label_set_text(banner_name, _("Linking..."));
+            lv_label_set_text(banner_right, "");
             break;
-        case CONN_ONLINE:
-            snprintf(buf, sizeof(buf), "#%06x %s# %s  (%s)", theme_hex(TC_accent), _("Linked"), name, where);
+        case YSF_RETRY:
+            snprintf(buf, sizeof(buf), "%s: %s", _("Trying again"), ys.why);
+            lv_label_set_text(banner_name, buf);
+            lv_label_set_text(banner_right, "");
             break;
-        case CONN_RETRY:
-            snprintf(buf, sizeof(buf), "%s: %s", _("Trying again"), why);
+        case YSF_ERROR:
+            snprintf(buf, sizeof(buf), "%s: %s", _("Stopped"), ys.why);
+            lv_label_set_text(banner_name, buf);
+            lv_label_set_text(banner_right, "");
             break;
         default:
-            snprintf(buf, sizeof(buf), "%s: %s", _("Stopped"), why);
+            lv_label_set_text(banner_name, _("Not linked"));
+            lv_label_set_text(banner_right, _("press Connect"));
             break;
     }
-    lv_label_set_text(state_lbl, buf);
-    if (tx_on) snprintf(buf, sizeof(buf), "#%06x %s# %s", theme_hex(TC_accent), _("Sending"), params.callsign.x);
-    else if (talking) snprintf(buf, sizeof(buf), "#%06x %s# %s", theme_hex(TC_accent), _("Heard"), talker);
-    else snprintf(buf, sizeof(buf), "%s", ambe_msg);
-    lv_label_set_text(talk_lbl, buf);
 
-    buf[0] = 0;
-    for (int i = 0; i < n_heard; i++) {
-        size_t len = strlen(buf);
+    lv_label_set_text(heard_hint, ys.conn == YSF_ONLINE ? _("PTT key talks") : "");
+    char calls[256] = "", info[256] = "";
 
-        snprintf(buf + len, sizeof(buf) - len, "%s  %us\n", heard[i].call, heard[i].secs);
+    for (int i = 0; i < ys.n_heard && i < heard_rows; i++) {
+        size_t n1 = strlen(calls), n2 = strlen(info);
+
+        hms(a, sizeof(a), ys.heard[i].when);
+        mmss(b, sizeof(b), ys.heard[i].secs);
+        snprintf(calls + n1, sizeof(calls) - n1, "%s%s", i ? "\n" : "", ys.heard[i].call);
+        snprintf(info + n2, sizeof(info) - n2, "%s%s  %s", i ? "\n" : "", a, b);
     }
-    lv_label_set_text(heard_lbl, buf);
+    lv_label_set_text(heard_call, calls);
+    lv_label_set_text(heard_info, info);
 }
 
 static void status_cb(lv_timer_t *t) {
@@ -326,23 +319,14 @@ static void status_cb(lv_timer_t *t) {
         rec[n] = 0;
         line(rec);
     }
-    if (fd >= 0 && n == 0) {        /* the helper ended: its last line (an error) stays on screen */
-        conn_t last = conn;
-        char   keep[sizeof(why)];
-
-        snprintf(keep, sizeof(keep), "%s", why);
-        helper_end();
-        if (last == CONN_ERROR) {
-            conn = CONN_ERROR;
-            snprintf(why, sizeof(why), "%s", keep);
-        }
-    }
-    if ((fd >= 0 && !ambe_run) != was_on) {
-        was_on = fd >= 0 && !ambe_run;
+    if (fd >= 0 && n == 0) helper_end();    /* the pen test's helper ended: its last line stays on screen */
+    ysf_status(&ys);
+    if (ys.on != was_on) {
+        was_on = ys.on;
         buttons_refresh(&btn_conn);
     }
-    if (tx_on != was_tx) {
-        was_tx = tx_on;
+    if (ys.tx_on != was_tx) {
+        was_tx = ys.tx_on;
         buttons_refresh(&btn_test);
     }
     show();
@@ -351,27 +335,23 @@ static void status_cb(lv_timer_t *t) {
 static void conn_cb(button_data_t *b) {
     (void)b;
     if (ambe_run) return;
-    if (fd >= 0) {
-        helper_end();       /* closing the socket is the helper's cue to unlink */
+    if (ys.on) {
+        ysf_disconnect();
         status_cb(NULL);
-        return;
-    }
-    if (reaping > 0) {
-        msg_update_text_fmt("YSF: %s", _("wait a moment"));
         return;
     }
     if (!params.callsign.x[0]) {
         msg_update_text_fmt("YSF: %s", _("set your callsign first (Settings > General)"));
         return;
     }
-    if (!launch("run")) msg_update_text_fmt("YSF: %s", _("the helper could not start"));
+    if (!ysf_connect()) msg_update_text_fmt("YSF: %s", _("the helper could not start"));
     status_cb(NULL);
 }
 
 /* The AMBE vocoder pen on the USB host port: the helper asks it for its product ID and says what came back */
 static void ambe_cb(button_data_t *b) {
     (void)b;
-    if (fd >= 0) {
+    if (ys.on) {
         msg_update_text_fmt("YSF: %s", _("disconnect first"));
         return;
     }
@@ -385,14 +365,12 @@ static void ambe_cb(button_data_t *b) {
 }
 
 static void test_cb(button_data_t *b) {
-    const char *cmd = tx_on ? "tx stop" : "tx test";
-
     (void)b;
-    if (fd < 0 || conn != CONN_ONLINE) {
+    if (!ys.on || ys.conn != YSF_ONLINE) {
         msg_update_text_fmt("YSF: %s", _("link to a reflector first"));
         return;
     }
-    send(fd, cmd, strlen(cmd), MSG_NOSIGNAL);
+    ysf_command(ys.tx_on ? "tx stop" : "tx test");
 }
 
 static void key_cb(lv_event_t *e) {
@@ -413,45 +391,106 @@ static void key_cb(lv_event_t *e) {
     }
 }
 
-static lv_obj_t *text(lv_coord_t y, const lv_font_t *font) {
+static lv_obj_t *rect(lv_coord_t x, lv_coord_t y, lv_coord_t w, lv_coord_t h, lv_color_t c) {
+    lv_obj_t *o = lv_obj_create(dialog.obj);
+
+    lv_obj_remove_style_all(o);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_style_bg_color(o, c, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    return o;
+}
+
+static lv_obj_t *text(lv_coord_t x, lv_coord_t y, lv_coord_t w, const lv_font_t *font, lv_color_t color,
+                      lv_text_align_t align) {
     lv_obj_t *l = lv_label_create(dialog.obj);
 
     lv_label_set_recolor(l, true);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(l, 770);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(l, w);
     lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, TC(text), 0);
-    lv_obj_set_pos(l, 14, y);
+    lv_obj_set_style_text_color(l, color, 0);
+    lv_obj_set_style_text_align(l, align, 0);
+    lv_obj_set_pos(l, x, y);
     lv_label_set_text(l, "");
     return l;
+}
+
+/* The dashboard's layout (DIALOG_W x DIALOG_H, about 796 x 300): a red bar, the big callsign with its state box and
+ * timer, the level, the last station, the reflector's blue banner and the stations heard */
+static void build(void) {
+    const lv_coord_t w = DIALOG_W;
+    lv_obj_t        *o;
+
+    rect(0, 0, w, 30, TC(err_strong));
+    o = rect(8, 4, 52, 22, TC(text_value));
+    lv_obj_set_style_radius(o, 4, 0);
+    lv_label_set_text(text(8, 5, 52, &sony_18, TC(dialog), LV_TEXT_ALIGN_CENTER), "YSF");
+    o = rect(68, 4, 84, 22, TC(info));
+    lv_obj_set_style_radius(o, 4, 0);
+    hdr_live = text(68, 5, 84, &sony_18, TC(text_value), LV_TEXT_ALIGN_CENTER);
+    hdr_call = text(166, 4, 160, &sony_22, TC(text_value), LV_TEXT_ALIGN_LEFT);
+    hdr_clock = text(w - 400, 4, 388, &sony_22, TC(text_value), LV_TEXT_ALIGN_RIGHT);
+
+    call_lbl = text(14, 30, 520, &sony_60, TC(text_mute), LV_TEXT_ALIGN_LEFT);
+    box_lbl  = text(w - 190, 38, 176, &sony_28, TC(text_dim), LV_TEXT_ALIGN_RIGHT);
+    time_lbl = text(w - 220, 76, 206, &sony_44, TC(text_mute), LV_TEXT_ALIGN_RIGHT);
+
+    lv_label_set_text(text(14, 116, 56, &sony_18, TC(info), LV_TEXT_ALIGN_LEFT), "LVL");
+    lvl_bar = lv_bar_create(dialog.obj);
+    lv_obj_set_pos(lvl_bar, 64, 118);
+    lv_obj_set_size(lvl_bar, 460, 14);
+    lv_bar_set_range(lvl_bar, 0, 100);
+    lv_obj_set_style_bg_color(lvl_bar, TC(panel), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(lvl_bar, TC(info), LV_PART_INDICATOR);
+    lv_obj_set_style_radius(lvl_bar, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(lvl_bar, 2, LV_PART_INDICATOR);
+    pen_lbl = text(536, 114, w - 546, &sony_16, TC(text_dim), LV_TEXT_ALIGN_RIGHT);
+
+    last_lbl = text(14, 140, w - 28, &sony_24, TC(text), LV_TEXT_ALIGN_LEFT);
+
+    rect(0, 170, w, 32, TC(info));
+    banner_name  = text(14, 172, w - 260, &sony_26, TC(text_value), LV_TEXT_ALIGN_LEFT);
+    banner_right = text(w - 250, 176, 236, &sony_20, TC(text_value), LV_TEXT_ALIGN_RIGHT);
+
+    lv_label_set_text(text(14, 208, 160, &sony_20, TC(err_strong), LV_TEXT_ALIGN_LEFT), "HEARD");
+    heard_hint = text(w - 340, 208, 326, &sony_18, TC(text_dim), LV_TEXT_ALIGN_RIGHT);
+
+    heard_rows = (DIALOG_H - 236) / 27;
+    if (heard_rows < 1) heard_rows = 1;
+    if (heard_rows > YSF_HEARD_MAX) heard_rows = YSF_HEARD_MAX;
+    heard_call = text(14, 234, 380, &sony_22, TC(text), LV_TEXT_ALIGN_LEFT);
+    heard_info = text(w - 380, 234, 366, &sony_22, TC(text_dim), LV_TEXT_ALIGN_RIGHT);
+    lv_obj_set_style_text_line_space(heard_call, 3, 0);
+    lv_obj_set_style_text_line_space(heard_info, 3, 0);
 }
 
 static void construct_cb(lv_obj_t *parent) {
     dialog.obj = dialog_init(parent);
     buttons_load_page(&page_1);
-    if (fd < 0) state_reset();
+    ysf_window_opened();
 
-    head_lbl  = text(6, &sony_22);
-    state_lbl = text(36, &sony_24);
-    talk_lbl  = text(68, &sony_22);
-    heard_lbl = text(104, &sony_20);
-    lv_label_set_long_mode(heard_lbl, LV_LABEL_LONG_CLIP);
-    lv_obj_set_height(heard_lbl, DIALOG_H - 112);
+    build();
 
     lv_group_add_obj(keyboard_group, dialog.obj);
     lv_obj_add_event_cb(dialog.obj, key_cb, LV_EVENT_KEY, NULL);
-    voice_focus_hint("YSF, linked to a reflector over the internet. Connect, then Test stream");
+    voice_focus_hint("YSF, linked to a reflector over the internet. Connect, then hold the PTT key to talk");
     lv_group_focus_obj(dialog.obj);
     lv_group_set_editing(keyboard_group, true);
 
-    was_on = fd >= 0 && !ambe_run;
-    was_tx = tx_on;
+    ysf_status(&ys);
+    was_on = ys.on;
+    was_tx = ys.tx_on;
     status_timer = lv_timer_create(status_cb, STATUS_MS, NULL);
     status_cb(NULL);
 }
 
 /* Closing the window unlinks: the helper sees the socket end */
 static void destruct_cb(void) {
+    ysf_window_closed();
+    ysf_voice_stop();
     if (status_timer) lv_timer_del(status_timer);
     status_timer = NULL;
     helper_end();
@@ -461,5 +500,5 @@ static void destruct_cb(void) {
     }
     reap_check();
     lv_group_remove_obj(dialog.obj);
-    head_lbl = state_lbl = talk_lbl = heard_lbl = NULL;
+    call_lbl = NULL;
 }
