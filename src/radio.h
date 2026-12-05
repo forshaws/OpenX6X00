@@ -97,6 +97,9 @@ void radio_change_mute();
 void radio_set_tci_mute(bool on);
 /* The scanner looking from one frequency to the next: the speaker quiet until it stops */
 void radio_set_scan_mute(bool on);
+/* An internet voice window (YSF) open: the receiver's own audio quiet, its squelch closed, while the app's sound plays
+ * on the speaker. The squelch setting is kept and comes back when the window closes */
+void radio_set_link_squelch(bool on);
 void radio_vol_refresh();
 
 void radio_set_pwr(float d);

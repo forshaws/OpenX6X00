@@ -65,6 +65,8 @@ static void destruct_cb(void);
 static void conn_cb(button_data_t *b);
 static void test_cb(button_data_t *b);
 static void ambe_cb(button_data_t *b);
+static void refl_cb(button_data_t *b);
+static void get_cb(button_data_t *b);
 static const char *conn_label(void);
 static const char *test_label(void);
 
@@ -72,7 +74,10 @@ static button_data_t btn_conn = {.type = BTN_TEXT_FN, .label_fn = conn_label, .p
 static button_data_t btn_test = {.type = BTN_TEXT_FN, .label_fn = test_label, .press = test_cb};
 static button_data_t btn_ambe = {.type = BTN_TEXT, .label = "AMBE\ntest", .press = ambe_cb};
 
-static buttons_page_t page_1 = {{&btn_conn, &btn_test, &btn_ambe}};
+static button_data_t btn_refl = {.type = BTN_TEXT, .label = "Reflector\nlist", .press = refl_cb};
+static button_data_t btn_get  = {.type = BTN_TEXT, .label = "Get\nlist", .press = get_cb};
+
+static buttons_page_t page_1 = {{&btn_conn, &btn_refl, &btn_get, &btn_test, &btn_ambe}};
 
 static dialog_t dialog = {
     .run          = false,
@@ -103,6 +108,9 @@ static uint64_t now_ms(void) {
 /* One line of the pen test helper's */
 static void line(char *text) {
     if (!strncmp(text, "ambe ", 5)) snprintf(ambe_msg, sizeof(ambe_msg), "%s", text + 5);
+    else if (!strncmp(text, "list ok", 7)) snprintf(ambe_msg, sizeof(ambe_msg), "%s: %s", _("Reflector list"), text + 8);
+    else if (!strncmp(text, "list error", 10))
+        snprintf(ambe_msg, sizeof(ambe_msg), "%s: %s", _("Reflector list failed"), text + 11);
 }
 
 static int open_log(posix_spawn_file_actions_t *fa) {
@@ -373,7 +381,262 @@ static void test_cb(button_data_t *b) {
     ysf_command(ys.tx_on ? "tx stop" : "tx test");
 }
 
+/* ---------- the reflector list ----------
+ * reflectors.txt next to ysf.conf: Pi-Star's YSF_Hosts.txt lines "id;name;description;host;port;..." (Get list fetches
+ * it) or a hand-made file of "name;description;host;port" lines; # lines are comments. Choosing one writes HOST= and
+ * PORT= into ysf.conf, the other keys stay. No list file: ysf.conf is what is linked to, as it always was */
+#define LIST_FILE  YSF_DIR "/reflectors.txt"
+#define CONF_FILE  YSF_DIR "/ysf.conf"
+
+typedef struct {
+    char     host[64];
+    uint16_t port;
+} refl_t;
+
+static lv_obj_t *list_box, *list_roller;
+static refl_t   *list_ent;
+static int       list_n;
+static uint64_t  list_key_ms;
+
+static void list_free(void) {
+    free(list_ent);
+    list_ent = NULL;
+    list_n   = 0;
+}
+
+static void conf_host(char *host, size_t hn, int *port) {
+    FILE *f = fopen(CONF_FILE, "r");
+    char  ln[256];
+
+    host[0] = 0;
+    *port   = 42000;
+    if (!f) return;
+    while (fgets(ln, sizeof(ln), f)) {
+        ln[strcspn(ln, "\r\n")] = 0;
+        if (!strncmp(ln, "HOST=", 5)) snprintf(host, hn, "%s", ln + 5);
+        else if (!strncmp(ln, "PORT=", 5) && atoi(ln + 5) > 0) *port = atoi(ln + 5);
+    }
+    fclose(f);
+}
+
+/* ysf.conf with this HOST and PORT, every other line as it was */
+static bool conf_set(const char *host, int port) {
+    char  *keep[64];
+    int    n = 0;
+    char   ln[256];
+    FILE  *f = fopen(CONF_FILE, "r");
+    bool   ok = false;
+
+    while (f && n < 60 && fgets(ln, sizeof(ln), f)) {
+        if (!strncmp(ln, "HOST=", 5) || !strncmp(ln, "PORT=", 5)) continue;
+        keep[n++] = strdup(ln);
+    }
+    if (f) fclose(f);
+    mkdir(YSF_DIR, 0755);
+    f = fopen(CONF_FILE ".tmp", "w");
+    if (f) {
+        fprintf(f, "HOST=%s\nPORT=%d\n", host, port);
+        for (int i = 0; i < n; i++) {
+            fputs(keep[i], f);
+            if (!strchr(keep[i], '\n')) fputc('\n', f);
+        }
+        ok = fclose(f) == 0 && rename(CONF_FILE ".tmp", CONF_FILE) == 0;
+    }
+    for (int i = 0; i < n; i++) free(keep[i]);
+    return ok;
+}
+
+/* The file into list_ent and the roller's text; false none */
+static char *list_load(void) {
+    FILE   *f = fopen(LIST_FILE, "r");
+    char    ln[512], *txt;
+    size_t  cap = 64 * 1024, len = 0, max = 4000;
+
+    if (!f) return NULL;
+    txt      = malloc(cap);
+    list_ent = calloc(max, sizeof(refl_t));
+    if (!txt || !list_ent) {
+        fclose(f);
+        free(txt);
+        list_free();
+        return NULL;
+    }
+    txt[0] = 0;
+    while (list_n < (int)max && fgets(ln, sizeof(ln), f)) {
+        char *fld[8] = {0};
+        int   nf = 0;
+
+        ln[strcspn(ln, "\r\n")] = 0;
+        if (ln[0] == '#' || !ln[0]) continue;
+        for (char *p = ln; nf < 8; nf++) {
+            fld[nf] = p;
+            p       = strchr(p, ';');
+            if (!p) {
+                nf++;
+                break;
+            }
+            *p++ = 0;
+        }
+        const char *name, *desc, *host, *port;
+
+        if (nf >= 5) {              /* id;name;description;host;port;... */
+            name = fld[1]; desc = fld[2]; host = fld[3]; port = fld[4];
+        } else if (nf == 4) {       /* name;description;host;port */
+            name = fld[0]; desc = fld[1]; host = fld[2]; port = fld[3];
+        } else {
+            continue;
+        }
+        if (!*host || atoi(port) <= 0 || atoi(port) > 65535) continue;
+        snprintf(list_ent[list_n].host, sizeof(list_ent[0].host), "%s", host);
+        list_ent[list_n].port = (uint16_t)atoi(port);
+        char row[160];
+        snprintf(row, sizeof(row), "%-16.16s %.40s", name, desc);
+        if (len + strlen(row) + 2 > cap) {
+            cap *= 2;
+            char *t = realloc(txt, cap);
+            if (!t) break;
+            txt = t;
+        }
+        len += (size_t)snprintf(txt + len, cap - len, "%s%s", list_n ? "\n" : "", row);
+        list_n++;
+    }
+    fclose(f);
+    if (!list_n) {
+        free(txt);
+        list_free();
+        return NULL;
+    }
+    return txt;
+}
+
+static void list_close(void) {
+    if (!list_box) return;
+    lv_obj_del(list_box);
+    list_box = list_roller = NULL;
+    list_free();
+}
+
+static void list_open(void) {
+    char *txt;
+    char  cur[64];
+    int   cport, sel = 0;
+
+    if (list_box) return;
+    txt = list_load();
+    if (!txt) {
+        msg_update_text_fmt("YSF: %s", _("no reflector list, linking to ysf.conf (Get list fetches one)"));
+        return;
+    }
+    list_box = lv_obj_create(dialog.obj);
+    lv_obj_remove_style_all(list_box);
+    lv_obj_set_pos(list_box, 0, 0);
+    lv_obj_set_size(list_box, DIALOG_W, DIALOG_H);
+    lv_obj_set_style_bg_color(list_box, TC(panel), 0);
+    lv_obj_set_style_bg_opa(list_box, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(list_box, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *t = lv_label_create(list_box);
+
+    lv_obj_set_style_text_font(t, &sony_20, 0);
+    lv_obj_set_style_text_color(t, TC(info), 0);
+    lv_obj_set_pos(t, 14, 6);
+    lv_label_set_text(t, _("Reflectors: turn to pick, press to choose, ESC back"));
+
+    list_roller = lv_roller_create(list_box);
+    lv_roller_set_options(list_roller, txt, LV_ROLLER_MODE_NORMAL);
+    free(txt);
+    lv_obj_set_style_text_font(list_roller, &sony_22, 0);
+    lv_obj_set_style_text_color(list_roller, TC(text), 0);
+    lv_obj_set_style_bg_color(list_roller, TC(panel), 0);
+    lv_obj_set_style_bg_color(list_roller, TC(info), LV_PART_SELECTED);
+    lv_obj_set_style_text_color(list_roller, TC(text_value), LV_PART_SELECTED);
+    lv_obj_set_style_border_width(list_roller, 0, 0);
+    lv_obj_set_pos(list_roller, 14, 36);
+    lv_obj_set_size(list_roller, DIALOG_W - 28, DIALOG_H - 46);
+    lv_roller_set_visible_row_count(list_roller, (DIALOG_H - 46) / 30);
+
+    conf_host(cur, sizeof(cur), &cport);
+    for (int i = 0; i < list_n; i++)
+        if (!strcmp(list_ent[i].host, cur) && list_ent[i].port == cport) {
+            sel = i;
+            break;
+        }
+    lv_roller_set_selected(list_roller, (uint16_t)sel, LV_ANIM_OFF);
+}
+
+/* The turn: one entry, ten when it is turned fast */
+static void list_step(int dir) {
+    int      sel = lv_roller_get_selected(list_roller);
+    uint64_t t   = now_ms();
+    int      step = (t - list_key_ms < 120) ? 10 : 1;
+
+    list_key_ms = t;
+    sel += dir * step;
+    if (sel < 0) sel = 0;
+    if (sel >= list_n) sel = list_n - 1;
+    lv_roller_set_selected(list_roller, (uint16_t)sel, LV_ANIM_OFF);
+}
+
+static void list_choose(void) {
+    int sel = lv_roller_get_selected(list_roller);
+
+    if (sel < 0 || sel >= list_n) return;
+    char host[64];
+    int  port = list_ent[sel].port;
+
+    snprintf(host, sizeof(host), "%s", list_ent[sel].host);
+    if (!conf_set(host, port)) {
+        msg_update_text_fmt("YSF: %s", _("could not write ysf.conf"));
+        return;
+    }
+    list_close();
+    if (ys.on) ysf_disconnect();
+    msg_update_text_fmt("YSF: %s %s:%d, %s", _("reflector set to"), host, port, _("press Connect"));
+    status_cb(NULL);
+}
+
+static void refl_cb(button_data_t *b) {
+    (void)b;
+    if (list_box) list_close();
+    else list_open();
+}
+
+static void get_cb(button_data_t *b) {
+    (void)b;
+    if (ys.on) {
+        msg_update_text_fmt("YSF: %s", _("disconnect first"));
+        return;
+    }
+    if (reaping > 0 || ambe_run) {
+        msg_update_text_fmt("YSF: %s", _("wait a moment"));
+        return;
+    }
+    snprintf(ambe_msg, sizeof(ambe_msg), "%s", _("Reflector list: fetching..."));
+    if (!launch("list")) snprintf(ambe_msg, sizeof(ambe_msg), "%s", _("the helper could not start"));
+    status_cb(NULL);
+}
+
 static void key_cb(lv_event_t *e) {
+    if (list_box) {
+        switch (*((uint32_t *)lv_event_get_param(e))) {
+            case LV_KEY_ESC:
+                list_close();
+                return;
+            case LV_KEY_ENTER:
+                list_choose();
+                return;
+            case LV_KEY_RIGHT:
+            case LV_KEY_DOWN:
+                list_step(1);
+                return;
+            case LV_KEY_LEFT:
+            case LV_KEY_UP:
+                list_step(-1);
+                return;
+            default:
+                break;      /* the volume keys below */
+        }
+    }
     switch (*((uint32_t *)lv_event_get_param(e))) {
         case LV_KEY_ESC:
             dialog_destruct();
@@ -499,6 +762,8 @@ static void destruct_cb(void) {
         else usleep(20000);
     }
     reap_check();
+    list_free();
+    list_box = list_roller = NULL;
     lv_group_remove_obj(dialog.obj);
     call_lbl = NULL;
 }

@@ -131,6 +131,7 @@ static void on_change_comp_ratio(Subject *subj, void *user_data);
 static void on_fw_zoom_change(Subject *subj, void *user_data);
 
 static void on_change_i(Subject *subj, void *user_data);
+static void on_squelch_change(Subject *subj, void *user_data);
 static void on_change_f(Subject *subj, void *user_data);
 static void on_rit_change(Subject *subj, void *user_data);
 static void on_split_change(Subject *subj, void *user_data);
@@ -278,6 +279,7 @@ static volatile bool    charger_asked;  /* the charger setting as last applied (
 static bool             mute = false;
 static bool             tci_mute = false;   /* a TCI client transmits: the speaker and the monitor off */
 static bool             scan_mute = false;  /* the scanner between stops: no noise burst at every step */
+static bool             link_sql  = false;  /* an internet voice window is open: the squelch closed on the receiver */
 static bool             rec_moni = false;   /* a screen recording takes the TX audio: the monitor at 30 at least (X6100) */
 static bool             digi_cap;       /* a digital app is open: never above its cap */
 static float            tune_cap;       /* a TUNE for an external tuner: never above its power (under the lock) */
@@ -502,7 +504,7 @@ void radio_start() {
 
     subject_subscribe_and_notify((Subject*)cfg_volume, on_volume_change, NULL);
     subject_subscribe((Subject*)cfg_speaker_off, on_volume_change, NULL);   /* Speaker always off */
-    subject_subscribe_and_notify((Subject*)cfg_squelch, on_change_i, (void*)HW_SQL);
+    subject_subscribe_and_notify((Subject*)cfg_squelch, on_squelch_change, NULL);
     subject_subscribe_and_notify((Subject*)cfg_pwr, on_pwr_change, NULL);
     subject_subscribe_and_notify((Subject*)cfg_output_gain, on_change_f, (void*)HW_ADC_DAC_GAIN_F);
     subject_subscribe_and_notify((Subject*)cfg_band_dac_offset, on_change_f, (void*)HW_DAC_GAIN_F);
@@ -879,6 +881,23 @@ void radio_set_scan_mute(bool on) {
 
 static void on_volume_change(Subject *subj, void *user_data) {
     radio_vol_refresh();
+}
+
+/* The squelch to the base: the setting, or closed while an internet voice window is open */
+static void squelch_send(void) {
+    int32_t v = link_sql ? BOARD_SQL_MAX : param_i_get(cfg_squelch);
+
+    WITH_RADIO_LOCK(hw_set_i(HW_SQL, v));
+}
+
+static void on_squelch_change(Subject *subj, void *user_data) {
+    squelch_send();
+}
+
+void radio_set_link_squelch(bool on) {
+    if (link_sql == on) return;
+    link_sql = on;
+    squelch_send();
 }
 
 bool radio_change_spmode(int16_t df) {

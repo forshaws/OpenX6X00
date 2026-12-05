@@ -1042,12 +1042,54 @@ def ambe():
     return 0 if good >= 8 else 1
 
 
+# The reflector list: Pi-Star's YSF_Hosts.txt (from DVRef), lines "id;name;description;host;port;...;". Fetched on the
+# GUI's asking into reflectors.txt next to ysf.conf, whole or not at all; the window reads that file. A hand-made file
+# of "name;description;host;port" lines works in its place
+LIST_FILE = os.path.join(os.path.dirname(CONF), "reflectors.txt")
+LIST_URLS = ("https://www.pistar.uk/downloads/YSF_Hosts.txt", "http://www.pistar.uk/downloads/YSF_Hosts.txt")
+
+
+def list_fetch():
+    import urllib.request
+    why = "no answer"
+    for url in LIST_URLS:
+        try:
+            with urllib.request.urlopen(url, timeout=15) as r:
+                data = r.read(2 * 1024 * 1024)
+        except Exception as e:
+            why = str(getattr(e, "reason", e))[:60]
+            continue
+        n = 0
+        for raw in data.decode("utf-8", "replace").splitlines():
+            f = raw.strip().split(";")
+            if len(f) >= 5 and not raw.startswith("#") and f[3] and f[4].isdigit():
+                n += 1
+        if n < 10:
+            why = "the list looks wrong"
+            continue
+        tmp = LIST_FILE + ".tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, LIST_FILE)
+        except OSError as e:
+            ambe_say("list error cannot save: %s" % e.strerror)
+            return 1
+        ambe_say("list ok %d" % n)
+        return 0
+    ambe_say("list error %s" % why)
+    return 1
+
+
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("run", "test", "ambe"):
-        print("usage: x6100-ysf run|test CALLSIGN | ambe", file=sys.stderr)
+    if len(sys.argv) < 2 or sys.argv[1] not in ("run", "test", "ambe", "list"):
+        print("usage: x6100-ysf run|test CALLSIGN | ambe | list", file=sys.stderr)
         return 2
     global TEST
     TEST = sys.argv[1] == "test"
+    if sys.argv[1] == "list":
+        TEST = not stat.S_ISSOCK(os.fstat(0).st_mode)
+        return list_fetch()
     if sys.argv[1] == "ambe":
         TEST = not stat.S_ISSOCK(os.fstat(0).st_mode)     # not the GUI socket (a terminal): print
         return ambe()

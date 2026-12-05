@@ -37,5 +37,7 @@ void ysf_status(ysf_status_t *out);
 bool ysf_connect(void);
 void ysf_disconnect(void);
 void ysf_window_opened(void);
+/* The YSF window is open (the hand mic F1 key is its push to talk) */
+bool ysf_is_open(void);
 void ysf_window_closed(void);
 void ysf_command(const char *line);     /* a command line to the helper, with its newline */

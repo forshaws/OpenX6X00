@@ -113,6 +113,7 @@
 #include "dialog_dmr.h"
 #include "dialog_ysf.h"
 #include "voice_net.h"
+#include "ysf.h"
 #include "first_start.h"
 #include "control_owner.h"
 #include "kbd_hyper.h"
@@ -1417,6 +1418,21 @@ static void mic_key_cb(lv_event_t *e) {
     bool            hold = ev->state == HKEY_LONG;
     bool            updown = ev->key == HKEY_UP || ev->key == HKEY_DOWN;
     bool            tune   = updown && param_i_get(cfg_mic_updown) == MIC_UPDOWN_TUNE;
+
+    /* With the YSF window open F1 on the hand mic is its push to talk: held to talk, let go to stop, the front PTT
+     * key's way (voice_ptt.h): it talks on the reflector and never keys the radio. The radio's own PTT key down
+     * keeps it: not both. F1 does its set action again once the window is closed */
+    static bool f1_talk;
+
+    if (ev->key == HKEY_F1 && (f1_talk || ysf_is_open())) {
+        if (ev->state == HKEY_PRESS) {
+            f1_talk = vnet_ptt_key(KEYPAD_PRESS);
+        } else if ((ev->state == HKEY_RELEASE || ev->state == HKEY_LONG_RELEASE) && f1_talk) {
+            f1_talk = false;
+            vnet_ptt_key(KEYPAD_RELEASE);
+        }
+        return;
+    }
 
     /* A key: the buttons back (Hide buttons). Not UP/DOWN on Tune, the main knob's detents, which leave them as the
      * knob does; held, the band, they come back */

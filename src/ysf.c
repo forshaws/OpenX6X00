@@ -8,6 +8,7 @@
 
 #include "board.h"
 #include "params/params.h"
+#include "radio.h"
 #include "util.h"
 #include "ysf_voice.h"
 
@@ -182,12 +183,22 @@ void ysf_disconnect(void) {
     vnet_disconnect(&ysf_app);
 }
 
+static bool window_open;
+
 void ysf_window_opened(void) {
+    window_open = true;
     vnet_window_opened(&ysf_app);
+    radio_set_link_squelch(true);       /* the receiver's own noise would play under the reflector's voice */
 }
 
 void ysf_window_closed(void) {
+    window_open = false;
+    radio_set_link_squelch(false);
     vnet_window_closed(&ysf_app);
+}
+
+bool ysf_is_open(void) {
+    return window_open;
 }
 
 void ysf_command(const char *line) {
