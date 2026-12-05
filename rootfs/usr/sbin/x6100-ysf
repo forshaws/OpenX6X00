@@ -350,7 +350,25 @@ def pen_open(dev, baud):
     termios.tcsetattr(fd, termios.TCSANOW, a)
     termios.tcflush(fd, termios.TCIOFLUSH)
     PEN_BUF[fd] = b""
+    try:        # the USB serial chip holds a short answer back for 16 ms by default: 1 ms
+        with open("/sys/bus/usb-serial/devices/%s/latency_timer" % os.path.basename(dev), "w") as f:
+            f.write("1")
+    except OSError:
+        pass
     return fd
+
+
+def pen_write(fd, data):
+    """All of data to the pen, waiting for room as it is let through"""
+    end = time.monotonic() + 2.0
+    while data:
+        try:
+            n = os.write(fd, data)
+            data = data[n:]
+        except BlockingIOError:
+            if time.monotonic() > end:
+                raise OSError("the pen does not take the audio")
+            select.select([], [fd], [], 0.05)
 
 
 PEN_BUF = {}
@@ -449,8 +467,8 @@ class Pen:
 
     def encode_many(self, frames):
         """Several frames of 160 samples: all sent first, then the answers (the pen works on them in turn)"""
-        for samples in frames:
-            os.write(self.fd, bytes([0x61, 0x01, 0x42, 0x02, 0x00, 0xA0]) + struct.pack(">160h", *samples))
+        pen_write(self.fd, b"".join(bytes([0x61, 0x01, 0x42, 0x02, 0x00, 0xA0]) + struct.pack(">160h", *samples)
+                                    for samples in frames))
         out = []
         while len(out) < len(frames):
             pkt = pen_read(self.fd, 0.5)
@@ -518,7 +536,7 @@ class Transmitter:
         self.odd = None
         self.q = []                 # packets built, waiting for their 100 ms slot
         self.next_send = None
-        self.stat = {"t0": time.monotonic(), "samples": 0, "last": None, "gap": 0.0, "under": 0, "over": 0, "sent": 0}
+        self.stat = {"t0": time.monotonic(), "samples": 0, "last": None, "gap": 0.0, "under": 0, "over": 0, "sent": 0, "pen": 0.0, "frames": 0}
         self.active = True
         self._hdr(FI_HEADER, 0, False)
 
@@ -550,7 +568,11 @@ class Transmitter:
             return
         frames = [self.pcm[i * 160:(i + 1) * 160] for i in range(n)]
         self.pcm = self.pcm[n * 160:]
-        for b9 in self.pen.encode_many(frames):
+        t0 = time.monotonic()
+        coded = self.pen.encode_many(frames)
+        self.stat["pen"] += time.monotonic() - t0
+        self.stat["frames"] += n
+        for b9 in coded:
             self.pending.append(pen72_to_49(b9))
             if len(self.pending) == 5:
                 self._packet(self.pending)
@@ -609,9 +631,10 @@ class Transmitter:
         self._hdr(FI_TERM, self.k + 1, True)
         st = self.stat
         secs = time.monotonic() - st["t0"]
-        log("tx stats: %.1f s, mic %d samples (%.0f/s), longest gap %d ms, packets %d, slots missed %d, runs ahead %d"
-            % (secs, st["samples"], st["samples"] / secs if secs else 0, st["gap"] * 1000, st["sent"], st["under"],
-               st["over"]))
+        log("tx stats: %.1f s, mic %d samples (%.0f/s), longest gap %d ms, packets %d, slots missed %d, runs ahead %d, "
+            "pen %d frames in %.2f s, %d mic records" % (secs, st["samples"], st["samples"] / secs if secs else 0,
+                                                       st["gap"] * 1000, st["sent"], st["under"], st["over"],
+                                                       st["frames"], st["pen"], st.get("recs", 0)))
 
 
 class Link:
@@ -920,10 +943,31 @@ def run(call, test):
                 link.txr.close()
             link.unlink()
             return 0
-        if rec[0] == 0:         # the mic, 16 kHz, from the session
+        if rec[0] == 0:         # the mic, 16 kHz, from the session: what else waits goes with it, in one go to the pen
+            pcm = rec[1:]
+            nrec = 1
+            for _ in range(30):
+                if not select.select([0], [], [], 0)[0]:
+                    break
+                try:
+                    more = os.read(0, 4096)
+                except OSError:
+                    break
+                if not more:
+                    break
+                if more[0] == 0:
+                    pcm += more[1:]
+                    nrec += 1
+                else:
+                    rec = more
+                    break
+            else:
+                rec = b"\x00"
             if isinstance(link, Link):
-                link.tx_audio(rec[1:])
-            continue
+                link.txr.stat["recs"] = link.txr.stat.get("recs", 0) + nrec
+                link.tx_audio(pcm)
+            if rec[0] == 0:
+                continue
         text = rec.decode("utf-8", "replace").strip()
         if text == "tx test":
             link.tx_begin(time.monotonic(), TEST_S)
