@@ -1,8 +1,10 @@
 /*
  * ysf_voice.c - YSF receive audio
  *
- * The helper (x6100-ysf) takes the five voice channels out of a YSFD packet and sends the 49 AMBE+2 bits of each. They
- * are decoded here with mbelib (the DMR app's decoder) and played through audio_listen_*, the way the DMR app plays.
+ * The helper (x6100-ysf) takes the five voice channels out of a YSFD packet. With the AMBE chip (the ThumbDV on the USB
+ * host port) it decodes them there and sends the sound (ysf_voice_push_pcm); without the chip, or when it stops
+ * answering, it sends the 49 AMBE+2 bits of each frame and they are decoded here with mbelib (the DMR app's decoder).
+ * Both are played through audio_listen_*, the way the DMR app plays.
  */
 #include "ysf_voice.h"
 
@@ -32,6 +34,8 @@
 #define OPEN_AGAIN_MS 5000
 #define GAIN_START  7.0f
 #define GAIN_MAX    50.0f
+#define GAIN_HW_START 1.0f
+#define GAIN_HW_MAX 4.0f
 #define PEAK_WANT   11000.0f
 #define GAIN_RISE   0.05f
 #define UV_QUALITY  3
@@ -39,7 +43,13 @@
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  cond = PTHREAD_COND_INITIALIZER;
-static uint8_t         queue[QUEUE][YSF_VOICE_BYTES];
+typedef struct {
+    bool    pcm;                            /* decoded by the AMBE chip: pcm_s; else the bits */
+    uint8_t bits[YSF_VOICE_BYTES];
+    int16_t pcm_s[YSF_PCM_SAMPLES];
+} qent_t;
+
+static qent_t          queue[QUEUE];
 static int             q_head, q_count;
 static bool            reset_req;
 static pthread_t       thread;
@@ -53,7 +63,7 @@ static bool keep_listening(void) {
 
 typedef struct {
     mbe_parms       cur, prev, prev_enh;
-    float           gain;
+    float           gain, hw_gain;      /* mbelib's output is small and gets a big gain; the chip's is about right */
     olivia_resamp_t rs;
     float           in[PACKET_PCM];
     float          *out;
@@ -65,7 +75,8 @@ typedef struct {
 
 static void dec_reset(player_t *p) {
     mbe_initMbeParms(&p->cur, &p->prev, &p->prev_enh);
-    p->gain = GAIN_START;
+    p->gain    = GAIN_START;
+    p->hw_gain = GAIN_HW_START;
 }
 
 static void cut_off(player_t *p) {
@@ -88,16 +99,22 @@ static void call_over(player_t *p) {
     p->open = false;
 }
 
-static void play(player_t *p, const uint8_t *rec) {
+static void play(player_t *p, const qent_t *e) {
     uint64_t now = get_time();
 
     for (int f = 0; f < 5; f++) {
-        char  d[49], err_str[64];
-        float out[FRAME_PCM], peak = 0;
-        int   errs = 0, errs2 = 0;
+        char   d[49], err_str[64];
+        float  out[FRAME_PCM], peak = 0;
+        int    errs = 0, errs2 = 0;
+        float *gain     = e->pcm ? &p->hw_gain : &p->gain;
+        float  gain_max = e->pcm ? GAIN_HW_MAX : GAIN_MAX;
 
-        for (int i = 0; i < 49; i++) d[i] = (rec[f * 7 + i / 8] >> (7 - (i & 7))) & 1;
-        mbe_processAmbe2450Dataf(out, &errs, &errs2, err_str, d, &p->cur, &p->prev, &p->prev_enh, UV_QUALITY);
+        if (e->pcm) {
+            for (int i = 0; i < FRAME_PCM; i++) out[i] = (float)e->pcm_s[f * FRAME_PCM + i];
+        } else {
+            for (int i = 0; i < 49; i++) d[i] = (e->bits[f * 7 + i / 8] >> (7 - (i & 7))) & 1;
+            mbe_processAmbe2450Dataf(out, &errs, &errs2, err_str, d, &p->cur, &p->prev, &p->prev_enh, UV_QUALITY);
+        }
         for (int i = 0; i < FRAME_PCM; i++) {
             float a = fabsf(out[i]);
 
@@ -106,17 +123,17 @@ static void play(player_t *p, const uint8_t *rec) {
         if (peak > 1.0f) {
             float want = PEAK_WANT / peak;
 
-            if (want < p->gain) p->gain = want;
-            else p->gain += (want - p->gain) * GAIN_RISE;
+            if (want < *gain) *gain = want;
+            else *gain += (want - *gain) * GAIN_RISE;
         }
-        if (p->gain > GAIN_MAX) p->gain = GAIN_MAX;
+        if (*gain > gain_max) *gain = gain_max;
         {
-            int lv = (int)(peak * p->gain / 32768.0f * 100.0f * 2.0f);
+            int lv = (int)(peak * *gain / 32768.0f * 100.0f * 2.0f);
 
             atomic_store(&level, lv > 100 ? 100 : lv);
         }
         for (int i = 0; i < FRAME_PCM; i++) {
-            float s = out[i] * p->gain;
+            float s = out[i] * *gain;
 
             p->in[f * FRAME_PCM + i] = (s > 32000.0f ? 32000.0f : s < -32000.0f ? -32000.0f : s) / 32768.0f;
         }
@@ -150,7 +167,7 @@ static void play(player_t *p, const uint8_t *rec) {
 
 static void *player_fn(void *arg) {
     player_t p = {0};
-    uint8_t  rec[YSF_VOICE_BYTES];
+    static qent_t rec;
 
     (void)arg;
     dec_reset(&p);
@@ -175,7 +192,7 @@ static void *player_fn(void *arg) {
         rst       = reset_req;
         reset_req = false;
         if (q_count) {
-            memcpy(rec, queue[q_head], sizeof(rec));
+            memcpy(&rec, &queue[q_head], sizeof(rec));
             q_head = (q_head + 1) % QUEUE;
             q_count--;
             have = true;
@@ -187,7 +204,7 @@ static void *player_fn(void *arg) {
         }
         if (p.open && !keep_listening()) cut_off(&p);
         else if (p.open && !have && get_time() - p.last_voice > GAP_MS) call_over(&p);
-        if (have) play(&p, rec);
+        if (have) play(&p, &rec);
     }
     if (p.open) cut_off(&p);
     audio_listen_end(USER);
@@ -197,7 +214,7 @@ static void *player_fn(void *arg) {
     return NULL;
 }
 
-void ysf_voice_push(const uint8_t *rec) {
+static void push(const uint8_t *bits, const int16_t *pcm) {
     if (!thread_live) {
         atomic_store(&running, true);
         if (pthread_create(&thread, NULL, player_fn, NULL) != 0) return;
@@ -205,11 +222,23 @@ void ysf_voice_push(const uint8_t *rec) {
     }
     pthread_mutex_lock(&lock);
     if (q_count < QUEUE) {
-        memcpy(queue[(q_head + q_count) % QUEUE], rec, YSF_VOICE_BYTES);
+        qent_t *e = &queue[(q_head + q_count) % QUEUE];
+
+        e->pcm = pcm != NULL;
+        if (pcm) memcpy(e->pcm_s, pcm, sizeof(e->pcm_s));
+        else memcpy(e->bits, bits, YSF_VOICE_BYTES);
         q_count++;
     }
     pthread_cond_signal(&cond);
     pthread_mutex_unlock(&lock);
+}
+
+void ysf_voice_push(const uint8_t *rec) {
+    push(rec, NULL);
+}
+
+void ysf_voice_push_pcm(const int16_t *pcm) {
+    push(NULL, pcm);
 }
 
 void ysf_voice_reset(void) {

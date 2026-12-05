@@ -1412,6 +1412,17 @@ static void mic_vol_repeat_cb(lv_timer_t *t) {
 static void knob_turn(int16_t diff, uint16_t dt);     /* the main knob turned (below) */
 
 /* Hand mic keys */
+#define F1_START_MS 200     /* the YSF over starts this long after the F1 key is up */
+
+static lv_timer_t *f1_start_timer;
+
+static void f1_start_cb(lv_timer_t *t) {
+    bool *talk = t->user_data;
+
+    f1_start_timer = NULL;      /* one shot: LVGL deletes it */
+    if (ysf_is_open()) *talk = vnet_ptt_key(KEYPAD_PRESS);
+}
+
 static void mic_key_cb(lv_event_t *e) {
     event_hkey_t   *ev   = lv_event_get_param(e);
     bool            tap  = ev->state == HKEY_RELEASE;
@@ -1419,19 +1430,39 @@ static void mic_key_cb(lv_event_t *e) {
     bool            updown = ev->key == HKEY_UP || ev->key == HKEY_DOWN;
     bool            tune   = updown && param_i_get(cfg_mic_updown) == MIC_UPDOWN_TUNE;
 
-    /* With the YSF window open F1 on the hand mic is its push to talk: held to talk, let go to stop, the front PTT
-     * key's way (voice_ptt.h): it talks on the reflector and never keys the radio. The radio's own PTT key down
-     * keeps it: not both. F1 does its set action again once the window is closed */
-    static bool f1_talk;
+    /* With the YSF window open F1 on the hand mic is its talk key: a tap talks, a second tap stops (a latch). Not
+     * held: with F1 held the transmitted audio carried a rhythmic noise that the front PTT key did not (a held key
+     * is on the hand mic's own line). The key still clicks on that line as it goes down and up, so the over starts
+     * F1_START_MS after the key is up, and the one that ends it throws away the last of the mic's audio in the
+     * helper ("tail drop"): the click is in neither frame of the over. The press goes the front PTT key's way
+     * (voice_ptt.h): it talks on the reflector and never keys the radio. F1 does its set action again once the
+     * window is closed */
+    static bool f1_talk, f1_armed;
 
-    if (ev->key == HKEY_F1 && (f1_talk || ysf_is_open())) {
+    if (f1_talk && !ysf_is_open()) {        /* the window closed while it talked */
+        f1_talk = false;
+        vnet_ptt_key(KEYPAD_RELEASE);
+    }
+    if (ev->key == HKEY_F1 && ysf_is_open()) {
         if (ev->state == HKEY_PRESS) {
-            f1_talk = vnet_ptt_key(KEYPAD_PRESS);
-        } else if ((ev->state == HKEY_RELEASE || ev->state == HKEY_LONG_RELEASE) && f1_talk) {
-            f1_talk = false;
-            vnet_ptt_key(KEYPAD_RELEASE);
+            if (f1_talk) {
+                f1_talk  = false;
+                f1_armed = false;
+                ysf_command("tail drop");
+                vnet_ptt_key(KEYPAD_RELEASE);
+            } else if (f1_start_timer) {    /* a tap while it waits to start: no over after all */
+                lv_timer_del(f1_start_timer);
+                f1_start_timer = NULL;
+                f1_armed       = false;
+            } else {
+                f1_armed = true;
+            }
+        } else if ((ev->state == HKEY_RELEASE || ev->state == HKEY_LONG_RELEASE) && f1_armed) {
+            f1_armed       = false;
+            f1_start_timer = lv_timer_create(f1_start_cb, F1_START_MS, &f1_talk);
+            lv_timer_set_repeat_count(f1_start_timer, 1);
         }
-        return;
+        return;     /* the long press of F1 does nothing here */
     }
 
     /* A key: the buttons back (Hide buttons). Not UP/DOWN on Tune, the main knob's detents, which leave them as the

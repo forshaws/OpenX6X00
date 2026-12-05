@@ -37,8 +37,14 @@
 #   ptt on | ptt off          the user's over: header, voice from the mic (encoded by the AMBE pen), terminator
 #   tx test                   a test stream of 3 s (a tone through the pen) to the reflector
 #   tx stop                   the stream ends now
+#   pos LAT LON | pos off     the radio's position (degrees, north and east positive): sent in the data channel of
+#                             the user's overs, eight frames to the cycle (FT 7); off: none, seven frames as before
+#   tail drop                 the audio held back (the last 0.12 s of the mic) is thrown away: the key that ends an over
+#                             clicks on the mic line
 # to the GUI:
 #   v <70 hex digits>         the voice of one packet heard: five AMBE+2 frames of 49 bits (7 bytes each)
+#   p <3200 hex digits>       the same decoded by the AMBE pen: 800 samples of 8 kHz speech, 16-bit little-endian
+#   rx hw | rx sw <why>       who decodes what is heard: the pen, or mbelib in the GUI (and why not the pen)
 #   tx limit                  an over ended at its longest (3 minutes)
 #   state connecting          linking
 #   state online <name> <host> <port>    linked: the reflector's name
@@ -72,6 +78,7 @@ POLL_S = 5.0              # the keepalive
 LOST_S = 30.0             # no answer for this long: not linked any more
 RX_GAP_S = 1.5            # no YSFD for this long: the station's over is over
 FRAME_S = 0.1             # one YSF frame is 100 ms
+TAIL_S = 0.12             # the last of the mic audio is held back: "tail drop" (the hand mic key's click) throws it away
 TX_PREBUF = 4             # packets kept back at the start of an over: the steady 100 ms beat has them to draw on
 TX_QMAX = 10              # packets waiting beyond this: the extra go out at once (the mic ran ahead)
 TEST_S = 3.0
@@ -242,8 +249,8 @@ def fich_bytes(fi, fn, ft=6, cs=2, cm=0, dt=2):
     return f
 
 
-def fich_encode(fi, fn):
-    f = fich_bytes(fi, fn)
+def fich_encode(fi, fn, ft=6):
+    f = fich_bytes(fi, fn, ft)
     add_crc(f, 6)
     b = [((f[0] << 4) & 0xFF0) | ((f[1] >> 4) & 0x00F), ((f[1] << 8) & 0xF00) | f[2],
          ((f[3] << 4) & 0xFF0) | ((f[4] >> 4) & 0x00F), ((f[4] << 8) & 0xF00) | f[5]]
@@ -272,6 +279,46 @@ def fr_data(frame, text, second):
         base = 30 + i * 18 + (9 if second else 0)
         frame[base:base + 9] = bits[i * 9:i * 9 + 9]
 
+
+
+# ---- TX: the position in a voice over (docs/C4FM-TEXT-MESSAGE-FORMAT.md of YSF-XTRA, 5.7). With a position the cycle
+# is eight frames (FT 7): FN6 and FN7 hold 20 bytes, a counter byte, 22 62 5f, 13 bytes of an APRS Mic-E position (the
+# '3', six latitude digits, three longitude bytes, three of speed and course), 0x20, 0x03 and a checksum (the sum of
+# the first 19 bytes). No symbol, no altitude. Sent only when the GUI has given a position (pos LAT LON) ----
+def mice13(lat, lon):
+    a = abs(lat)
+    deg = int(a)
+    mins = int(round((a - deg) * 6000.0))               # hundredths of a minute
+    if mins >= 6000:
+        deg, mins = deg + 1, mins - 6000
+    o = abs(lon)
+    ld = int(o)
+    lm = int(round((o - ld) * 6000.0))
+    if lm >= 6000:
+        ld, lm = ld + 1, lm - 6000
+    if deg > 90 or (deg == 90 and mins) or ld >= 180:
+        raise ValueError("position out of range")
+    digs = [deg // 10, deg % 10, mins // 1000, (mins // 100) % 10, (mins // 10) % 10, mins % 10]
+    if ld <= 9:
+        lon_off, lonb = 1, ld + 118
+    elif ld <= 99:
+        lon_off, lonb = 0, ld + 28
+    elif ld <= 109:
+        lon_off, lonb = 1, ld + 8
+    else:
+        lon_off, lonb = 1, ld - 72
+    flags = [1, 0, 1, 1 if lat >= 0 else 0, lon_off, 1 if lon < 0 else 0]
+    dest = bytes(((0x50 if f else 0x30) + dg) for dg, f in zip(digs, flags))
+    mm, hh = lm // 100, lm % 100
+    # standing still: speed 0 (sent as 800) and course 0 (sent as 400): 'l', ' ', 0x1c as a real radio sends
+    return b"3" + dest + bytes([lonb, (mm + 60 if mm < 10 else mm) + 28, hh + 28, 80 + 28, 4 + 28, 28])
+
+
+def pos_frames(lat, lon):
+    """The data channel texts of FN6 and FN7 (10 bytes each)"""
+    b = bytes([0x00, 0x22, 0x62, 0x5F]) + mice13(lat, lon) + b"\x20\x03"
+    b += bytes([sum(b) & 0xFF])
+    return b[:10], b[10:]
 
 
 # ---- TX: the pen's frame to the YSF voice channel. With the DMR rate (3600 bps, 2450 of voice) the pen returns 72
@@ -312,6 +359,39 @@ def pen72_to_49(b9):
     b = [c1[j] for j in range(22, 10, -1)]
     c = [fr[2][j] for j in range(10, -1, -1)] + [fr[3][j] for j in range(13, -1, -1)]
     return a + b + c
+
+
+def pen49_to_72(bits):
+    """pen72_to_49 the other way: the pen's 9 bytes for 49 AMBE+2 bits, with the Golay codes of C0 and C1 and the mask on
+    C1 put back, as the pen's own encoder returns them. What the pen decodes (RX over the pen)"""
+    a = int("".join(map(str, bits[:12])), 2)
+    b = int("".join(map(str, bits[12:24])), 2)
+    v0 = golay24128(a)
+    r = b << 11
+    for i in range(22, 10, -1):
+        if r & (1 << i):
+            r ^= 0xC75 << (i - 11)
+    cw = (b << 11) | (r & 0x7FF)
+    mask = pr_mask(a)
+    fr = [[0] * n for n in WORD_LEN]
+    for j in range(24):
+        fr[0][j] = (v0 >> j) & 1
+    for j in range(23):
+        fr[1][j] = ((cw >> j) & 1) ^ mask[22 - j]
+    for k, j in enumerate(range(10, -1, -1)):
+        fr[2][j] = bits[24 + k]
+    for k, j in enumerate(range(13, -1, -1)):
+        fr[3][j] = bits[35 + k]
+    out = bytearray(9)
+    for n in range(72):
+        k = (n % 4) * 18 + n // 4
+        w = 0
+        while k >= WORD_LEN[w]:
+            k -= WORD_LEN[w]
+            w += 1
+        if fr[w][WORD_LEN[w] - 1 - k]:
+            out[n >> 3] |= 0x80 >> (n & 7)
+    return bytes(out)
 
 
 def put_voice(frame, ch, bits49):
@@ -478,6 +558,19 @@ class Pen:
                 out.append(pkt[1][2:11])
         return out
 
+    def decode_many(self, frames72):
+        """Several frames of 9 bytes (what encode returns): all sent first, then the answers: 160 samples of 8 kHz
+        speech each (a channel packet in, a speech packet out)"""
+        pen_write(self.fd, b"".join(bytes([0x61, 0x00, 0x0B, 0x01, 0x01, 72]) + f for f in frames72))
+        out = []
+        while len(out) < len(frames72):
+            pkt = pen_read(self.fd, 0.5)
+            if not pkt:
+                raise OSError("the pen does not answer")
+            if pkt[0] == 2 and len(pkt[1]) >= 322 and pkt[1][0] == 0 and pkt[1][1] == 160:
+                out.append(struct.unpack(">160h", pkt[1][2:322]))
+        return out
+
     def close(self):
         try:
             os.close(self.fd)
@@ -509,21 +602,22 @@ class Transmitter:
         self.pen = None
         self.rid = (conf["RADIOID"].encode("ascii", "replace") + b" " * 5)[:5] if conf["RADIOID"] else b" " * 5
         self.active = False
+        self.ft = 6
+        self.fn6 = self.fn7 = None
 
     def ensure_pen(self):
         if self.pen is None:
-            self.pen = Pen(self.conf)
-            log("pen %s %s %d" % (self.pen.prod, self.pen.dev, self.pen.baud))
+            self.pen = self.link.pen_get()
 
     def close(self):
         if self.pen:
-            self.pen.close()
+            self.link.pen_drop()
             self.pen = None
 
     def _hdr(self, fi, n, end):
         p = bytearray(120)
         p[0:5] = SYNC
-        p[5:30] = fich_encode(fi, 0)
+        p[5:30] = fich_encode(fi, 0, self.ft)
         fr_data(p, b"*" * 5 + self.rid + pad10(self.link.call), False)
         fr_data(p, b" " * 20, True)
         self.link.send(ysfd(self.link.call, self.link.dest, n, end, p))
@@ -536,6 +630,14 @@ class Transmitter:
         self.odd = None
         self.q = []                 # packets built, waiting for their 100 ms slot
         self.next_send = None
+        self.fn6 = self.fn7 = None
+        pos = getattr(self.link, "pos", None)
+        if pos:
+            try:
+                self.fn6, self.fn7 = pos_frames(*pos)
+            except ValueError:
+                pass
+        self.ft = 7 if self.fn6 else 6
         self.stat = {"t0": time.monotonic(), "samples": 0, "last": None, "gap": 0.0, "under": 0, "over": 0, "sent": 0, "pen": 0.0, "frames": 0}
         self.active = True
         self._hdr(FI_HEADER, 0, False)
@@ -580,12 +682,14 @@ class Transmitter:
 
     def _packet(self, frames):
         texts = {0: b"*" * 5 + self.rid, 1: pad10(self.link.call), 2: pad10(self.link.dest),
-                 5: b" " * 5 + self.rid, 6: bytes(10)}
-        fn = self.k % 7
+                 5: b" " * 5 + self.rid, 6: self.fn6 or bytes(10)}
+        if self.fn7:
+            texts[7] = self.fn7
+        fn = self.k % (8 if self.fn7 else 7)
         p = bytearray(120)
         p[0:5] = SYNC
         vd2_data(p, texts.get(fn, b" " * 10))
-        p[5:30] = fich_encode(FI_COMMS, fn)
+        p[5:30] = fich_encode(FI_COMMS, fn, self.ft)
         for ch, bits in enumerate(frames):
             put_voice(p, ch, bits)
         self.k += 1
@@ -661,6 +765,8 @@ class Link:
         self.tx_next = 0.0
         self.tx_test = False
         self.tx_i = 0
+        self.conf = conf
+        self.pen_at = None
         self.txr = Transmitter(self, conf)
 
     def resolve(self):
@@ -703,6 +809,8 @@ class Link:
                     self.name = name
                     to_gui("state online %s %s %d" % (name or "-", self.host, self.port))
                     log("linked to %s (%s)" % (name, self.addr))
+                    if self.pen is None:
+                        self.pen_at = time.monotonic() + 0.3    # the pen next, not in the middle of the answer
             elif data[:4] == b"YSFD" and len(data) == YSFD_LEN and not self.tx:
                 who = data[14:24].decode("ascii", "replace").strip() or "?"
                 dest = data[24:34].decode("ascii", "replace").strip() or "?"
@@ -714,17 +822,70 @@ class Link:
                 self.rx_last = now
                 v = dn_voice(data[35:155])
                 if v:
-                    to_gui("v " + v.hex())
+                    self.rx_voice(v)
                 if data[34] & 1:
                     self.rx_over(now)
+
+    def pen_get(self):
+        """The pen, opened and checked on first use; OSError when there is none"""
+        if self.pen is None:
+            pen = Pen(self.conf)
+            log("pen %s %s %d" % (pen.prod, pen.dev, pen.baud))
+            self.pen = pen
+            self.rx_check(pen)
+        return self.pen
+
+    def pen_drop(self):
+        if self.pen:
+            self.pen.close()
+        self.pen = None
+        self.rx_hw = False
+
+    def rx_check(self, pen):
+        """Received voice over the pen only once it has shown it works: 20 frames of a test tone encoded by the pen come
+        back to the same 72 bits through pen72_to_49 and pen49_to_72, and the pen decodes them to sound"""
+        try:
+            frames = pen.encode_many([tone(i * 160, 160) for i in range(20)])
+            good = sum(1 for b9 in frames if pen49_to_72(pen72_to_49(b9)) == b9)
+            pcm = pen.decode_many(frames[10:])
+            peak = max(abs(x) for x in pcm[-1])
+        except (OSError, ValueError, IndexError) as e:
+            log("rx check: %s" % e)
+            self.rx_hw, why = False, "the pen did not decode"
+        else:
+            log("rx check: %d/20 frames rebuilt exactly, decoded peak %d" % (good, peak))
+            self.rx_hw = good >= 18 and peak > 200
+            why = "the pen's frames do not rebuild (%d/20)" % good if good < 18 else "the pen decoded silence"
+        to_gui("rx hw" if self.rx_hw else "rx sw " + why)
+
+    def rx_voice(self, v):
+        """One packet's voice (35 bytes: five frames of 49 bits): decoded on the pen and sent as sound, else as bits
+        for mbelib in the GUI. A pen that stops answering ends the pen's decoding for the link"""
+        if self.rx_hw and self.pen:
+            try:
+                bits = [[(v[ch * 7 + (i >> 3)] >> (7 - (i & 7))) & 1 for i in range(49)] for ch in range(5)]
+                pcm = self.pen.decode_many([pen49_to_72(b) for b in bits])
+                to_gui("p " + b"".join(struct.pack("<160h", *f) for f in pcm).hex())
+                return
+            except (OSError, struct.error) as e:
+                log("rx decode: %s: mbelib from here" % e)
+                self.rx_hw = False
+                to_gui("rx sw the pen stopped answering")
+        to_gui("v " + v.hex())
 
     def rx_over(self, now):
         if self.rx_call:
             to_gui("end %s %d" % (self.rx_call, round(self.rx_last - self.rx_start)))
         self.rx_call = None
 
+    pen = None      # the AMBE pen, opened when it is first needed (the link coming up, or the first over)
+    rx_hw = False   # received voice goes through the pen (a checked one); else mbelib in the GUI
+    hold = b""      # the last TAIL_S of the mic's audio, not sent yet
+    pos = None      # (lat, lon) from the GUI: sent in the over's data channel; None: no position
+
     def tx_begin(self, now, seconds, test=True):
         """seconds > 0 with test: a test stream of a tone; otherwise the user's voice (PTT) from the mic"""
+        self.hold = b""
         if not self.online:
             to_gui("tx refused not linked")
             return
@@ -748,6 +909,9 @@ class Link:
             return
         self.tx = False
         try:
+            if self.hold and not self.tx_test:
+                self.txr.feed16(self.hold)      # the held back end of the over goes out with it
+            self.hold = b""
             self.txr.end()
         except OSError as e:
             log("tx end: %s" % e)
@@ -758,12 +922,23 @@ class Link:
     def tx_audio(self, data):
         if self.tx and not self.tx_test:
             try:
-                self.txr.feed16(data)
+                self.hold += data
+                cut = (len(self.hold) - int(TAIL_S * 16000) * 2) & ~1
+                if cut > 0:
+                    out, self.hold = self.hold[:cut], self.hold[cut:]
+                    self.txr.feed16(out)
             except OSError as e:
                 log("tx audio: %s" % e)
                 self.tx_end(time.monotonic())
 
     def tick(self, now):
+        if self.pen_at and now >= self.pen_at and not self.tx:
+            self.pen_at = None
+            try:
+                self.pen_get()
+            except (OSError, ValueError) as e:      # no pen: the link works without it, heard through mbelib
+                log("no pen for RX: %s" % e)
+                to_gui("rx sw no AMBE pen")
         if self.tx:
             self.txr.pump(now)
         if self.tx and self.tx_test and now >= self.tx_next:
@@ -964,7 +1139,8 @@ def run(call, test):
             else:
                 rec = b"\x00"
             if isinstance(link, Link):
-                link.txr.stat["recs"] = link.txr.stat.get("recs", 0) + nrec
+                if link.tx:         # mic audio with no over going: nothing to count, nothing to send
+                    link.txr.stat["recs"] = link.txr.stat.get("recs", 0) + nrec
                 link.tx_audio(pcm)
             if rec[0] == 0:
                 continue
@@ -977,6 +1153,16 @@ def run(call, test):
             link.tx_begin(time.monotonic(), 0, False)
         elif text == "ptt off" and isinstance(link, Link):
             link.tx_end(time.monotonic())
+        elif text == "tail drop" and isinstance(link, Link):
+            link.hold = b""
+        elif text.startswith("pos") and isinstance(link, Link):
+            f = text.split()
+            try:
+                link.pos = (float(f[1]), float(f[2])) if len(f) == 3 and f[1] != "off" else None
+                if link.pos:
+                    mice13(*link.pos)       # out of range: no position
+            except ValueError:
+                link.pos = None
 
 
 def ambe_say(line):
@@ -1054,10 +1240,11 @@ def list_fetch():
     why = "no answer"
     for url in LIST_URLS:
         try:
-            with urllib.request.urlopen(url, timeout=15) as r:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux) OpenX6X00-YSF"})
+            with urllib.request.urlopen(req, timeout=15) as r:
                 data = r.read(2 * 1024 * 1024)
         except Exception as e:
-            why = str(getattr(e, "reason", e))[:60]
+            why = ("%s %s" % (getattr(e, "code", ""), getattr(e, "reason", e))).strip()[:60]
             continue
         n = 0
         for raw in data.decode("utf-8", "replace").splitlines():

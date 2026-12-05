@@ -77,6 +77,27 @@ static void s_line(char *text) {
         ysf_voice_push(rec);
         return;
     }
+    if (text[0] == 'p' && text[1] == ' ') {     /* a packet's voice, decoded by the AMBE chip: 800 samples */
+        static int16_t pcm[YSF_PCM_SAMPLES];
+
+        if (strlen(text + 2) < 4 * YSF_PCM_SAMPLES) return;
+        for (int i = 0; i < YSF_PCM_SAMPLES; i++) {
+            int b0 = hex_val(text[2 + 4 * i]), b1 = b0 < 0 ? -1 : hex_val(text[3 + 4 * i]);
+            int b2 = b1 < 0 ? -1 : hex_val(text[4 + 4 * i]), b3 = b2 < 0 ? -1 : hex_val(text[5 + 4 * i]);
+
+            if (b3 < 0) return;
+            pcm[i] = (int16_t)((b2 << 12) | (b3 << 8) | (b0 << 4) | b1);   /* little-endian pairs of hex digits */
+        }
+        ysf_voice_push_pcm(pcm);
+        return;
+    }
+    if (!strncmp(text, "rx ", 3)) {             /* who decodes what is heard */
+        pthread_mutex_lock(&st_lock);
+        if (!strcmp(text + 3, "hw")) snprintf(st.rxdec, sizeof(st.rxdec), "AMBE chip");
+        else snprintf(st.rxdec, sizeof(st.rxdec), "software (%s)", !strncmp(text + 3, "sw ", 3) ? text + 6 : "?");
+        pthread_mutex_unlock(&st_lock);
+        return;
+    }
     pthread_mutex_lock(&st_lock);
     if (!strcmp(text, "state connecting")) {
         st.conn = YSF_CONNECTING;
@@ -142,6 +163,7 @@ static void s_line(char *text) {
 static void s_talk(bool start, bool bt, bool link) {
     (void)bt;
     (void)link;
+    radio_set_link_talk(start);     /* the speaker and the monitor off for the over: no voice out of the speaker */
     vnet_send(start ? "ptt on\n" : "ptt off\n");
 }
 
@@ -193,6 +215,7 @@ void ysf_window_opened(void) {
 
 void ysf_window_closed(void) {
     window_open = false;
+    radio_set_link_talk(false);
     radio_set_link_squelch(false);
     vnet_window_closed(&ysf_app);
 }

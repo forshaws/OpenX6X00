@@ -100,6 +100,9 @@ void radio_set_scan_mute(bool on);
 /* An internet voice window (YSF) open: the receiver's own audio quiet, its squelch closed, while the app's sound plays
  * on the speaker. The squelch setting is kept and comes back when the window closes */
 void radio_set_link_squelch(bool on);
+/* An over of the user's on an internet voice link (YSF): the speaker and the TX monitor off while the mic is open, so
+ * the voice does not come out of the speaker. They come back at the end of the over */
+void radio_set_link_talk(bool on);
 void radio_vol_refresh();
 
 void radio_set_pwr(float d);

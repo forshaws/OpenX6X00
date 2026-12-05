@@ -23,6 +23,7 @@ typedef struct {
     bool        on;                 /* a session of this app */
     ysf_conn_t  conn;
     char        why[112], name[48], where[96], talker[16];
+    char        rxdec[64];          /* who decodes what is heard: "AMBE chip", or "software (the reason)"; "" not told yet */
     bool        talking;            /* a station is heard */
     bool        tx_on;              /* we send */
     char        dest[16];           /* who the station heard talks to */

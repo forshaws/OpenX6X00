@@ -279,6 +279,7 @@ static volatile bool    charger_asked;  /* the charger setting as last applied (
 static bool             mute = false;
 static bool             tci_mute = false;   /* a TCI client transmits: the speaker and the monitor off */
 static bool             scan_mute = false;  /* the scanner between stops: no noise burst at every step */
+static bool             link_talk = false;  /* an over on an internet voice link: the speaker and the monitor off */
 static bool             link_sql  = false;  /* an internet voice window is open: the squelch closed on the receiver */
 static bool             rec_moni = false;   /* a screen recording takes the TX audio: the monitor at 30 at least (X6100) */
 static bool             digi_cap;       /* a digital app is open: never above its cap */
@@ -846,7 +847,7 @@ void radio_change_mute() {
  * silences the speaker (headphones connected) or while a TCI client transmits; the monitor 0 at AF 0 too, which otherwise still played FT8's
  * tones (issue #1). A screen recording keeps the monitor at 30 at least on the X6100, but not under a TCI client's PTT */
 void radio_vol_refresh() {
-    bool    muted = mute || tci_mute || scan_mute || btaudio_speaker_muted() || param_i_get(cfg_speaker_off);
+    bool    muted = mute || tci_mute || scan_mute || link_talk || btaudio_speaker_muted() || param_i_get(cfg_speaker_off);
     int32_t vol   = param_i_get(cfg_volume);
     int32_t moni  = param_i_get(cfg_moni);
 #ifdef BOARD_X6200
@@ -870,6 +871,12 @@ void radio_vol_refresh() {
 void radio_set_tci_mute(bool on) {
     if (tci_mute == on) return;
     tci_mute = on;
+    radio_vol_refresh();
+}
+
+void radio_set_link_talk(bool on) {
+    if (link_talk == on) return;
+    link_talk = on;
     radio_vol_refresh();
 }
 
