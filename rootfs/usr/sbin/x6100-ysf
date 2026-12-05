@@ -72,6 +72,8 @@ POLL_S = 5.0              # the keepalive
 LOST_S = 30.0             # no answer for this long: not linked any more
 RX_GAP_S = 1.5            # no YSFD for this long: the station's over is over
 FRAME_S = 0.1             # one YSF frame is 100 ms
+TX_PREBUF = 4             # packets kept back at the start of an over: the steady 100 ms beat has them to draw on
+TX_QMAX = 10              # packets waiting beyond this: the extra go out at once (the mic ran ahead)
 TEST_S = 3.0
 TX_MAX_S = 180.0          # an over's longest
 SYNC = bytes([0xD4, 0x71, 0xC9, 0x63, 0x4D])
@@ -514,6 +516,9 @@ class Transmitter:
         self.pending = []
         self.pcm = []
         self.odd = None
+        self.q = []                 # packets built, waiting for their 100 ms slot
+        self.next_send = None
+        self.stat = {"t0": time.monotonic(), "samples": 0, "last": None, "gap": 0.0, "under": 0, "over": 0, "sent": 0}
         self.active = True
         self._hdr(FI_HEADER, 0, False)
 
@@ -522,6 +527,12 @@ class Transmitter:
         if not self.active:
             return
         x = struct.unpack("<%dh" % (len(data) // 2), data[:len(data) // 2 * 2])
+        now = time.monotonic()
+        st = self.stat
+        st["samples"] += len(x)
+        if st["last"] is not None and now - st["last"] > st["gap"]:
+            st["gap"] = now - st["last"]
+        st["last"] = now
         prev = self.odd if self.odd is not None else 0
         out = []
         for i in range(0, len(x) - 1, 2):
@@ -556,7 +567,29 @@ class Transmitter:
         for ch, bits in enumerate(frames):
             put_voice(p, ch, bits)
         self.k += 1
-        self.link.send(ysfd(self.link.call, self.link.dest, self.k, False, p))
+        self.q.append(ysfd(self.link.call, self.link.dest, self.k, False, p))
+        self.pump(time.monotonic())
+
+    def pump(self, now):
+        """One packet every 100 ms, whatever the rhythm the mic's audio comes in"""
+        if not self.active or not self.q:
+            if self.active and self.next_send is not None and now >= self.next_send + FRAME_S:
+                self.stat["under"] += 1     # nothing to send for a slot: the beat starts again with the prebuffer
+                self.next_send = None
+            return
+        if self.next_send is None:
+            if len(self.q) < TX_PREBUF:
+                return
+            self.next_send = now
+        while self.q and now >= self.next_send:
+            self.link.send(self.q.pop(0))
+            self.stat["sent"] += 1
+            self.next_send += FRAME_S
+        if len(self.q) > TX_QMAX:
+            self.stat["over"] += 1
+            while len(self.q) > TX_PREBUF:
+                self.link.send(self.q.pop(0))
+                self.stat["sent"] += 1
 
     def end(self):
         if not self.active:
@@ -568,8 +601,17 @@ class Transmitter:
                 self.pending.append(pen72_to_49(self.pen.encode([0] * 160)))
             self._packet(self.pending)
             self.pending = []
+        for pkt in self.q:
+            self.link.send(pkt)
+            self.stat["sent"] += 1
+        self.q = []
         self.active = False
         self._hdr(FI_TERM, self.k + 1, True)
+        st = self.stat
+        secs = time.monotonic() - st["t0"]
+        log("tx stats: %.1f s, mic %d samples (%.0f/s), longest gap %d ms, packets %d, slots missed %d, runs ahead %d"
+            % (secs, st["samples"], st["samples"] / secs if secs else 0, st["gap"] * 1000, st["sent"], st["under"],
+               st["over"]))
 
 
 class Link:
@@ -699,6 +741,8 @@ class Link:
                 self.tx_end(time.monotonic())
 
     def tick(self, now):
+        if self.tx:
+            self.txr.pump(now)
         if self.tx and self.tx_test and now >= self.tx_next:
             if now >= self.tx_until:
                 self.tx_end(now)
