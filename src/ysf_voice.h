@@ -14,3 +14,7 @@ void ysf_voice_reset(void);                 /* a new talker: the decoder starts 
 void ysf_voice_stop(void);                  /* the window closes: the player thread ends */
 
 int ysf_voice_level(void);                  /* 0..100: the last frames' level, for the window's meter */
+
+void ysf_voice_beep(void);                  /* GUI thread: a soft beep on the same listener, after a station's over */
+#define YSF_SPEC_BINS 32                    /* the 3D scope: 125 Hz a bin, 0 to 4 kHz */
+unsigned ysf_voice_spectrum(uint8_t out[YSF_SPEC_BINS]);   /* the last packet's, 0..255; the count of packets so far */

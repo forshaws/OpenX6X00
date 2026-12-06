@@ -85,6 +85,14 @@ static button_data_t btn_refl = {.type = BTN_TEXT, .label = "Reflector\nlist", .
 static button_data_t btn_get  = {.type = BTN_TEXT, .label = "Get\nlist", .press = get_cb};
 static button_data_t btn_pos  = {.type = BTN_TEXT_FN, .label_fn = pos_label, .press = pos_cb};
 
+static void scope_cb(button_data_t *b);
+static void beep_cb(button_data_t *b);
+static const char *scope_label(void);
+static const char *beep_label(void);
+
+static button_data_t btn_scope = {.type = BTN_TEXT_FN, .label_fn = scope_label, .press = scope_cb};
+static button_data_t btn_beep  = {.type = BTN_TEXT_FN, .label_fn = beep_label, .press = beep_cb};
+
 static buttons_page_t page_1, page_2;
 
 static button_data_t btn_page1 = {.type = BTN_TEXT, .label = "(YSF 1:2)", .press = button_next_page_cb,
@@ -92,8 +100,8 @@ static button_data_t btn_page1 = {.type = BTN_TEXT, .label = "(YSF 1:2)", .press
 static button_data_t btn_page2 = {.type = BTN_TEXT, .label = "(YSF 2:2)", .press = button_next_page_cb,
                                   .hold = button_prev_page_cb, .next = &page_1, .prev = &page_1};
 
-static buttons_page_t page_1 = {{&btn_conn, &btn_refl, &btn_get, &btn_test, &btn_page1}};
-static buttons_page_t page_2 = {{&btn_pos, &btn_ambe, NULL, NULL, &btn_page2}};
+static buttons_page_t page_1 = {{&btn_conn, &btn_refl, &btn_scope, &btn_test, &btn_page1}};
+static buttons_page_t page_2 = {{&btn_pos, &btn_get, &btn_beep, &btn_ambe, &btn_page2}};
 
 static dialog_t dialog = {
     .run          = false,
@@ -116,6 +124,12 @@ static ysf_status_t ys;                 /* the link, from the session */
 static bool         pos_on;             /* Position: On (below) */
 static char         pos_src[12];        /* where the position is from now: "GPS", "Phone", "Locator", "" none */
 static void         pos_tick(void);
+static char         cur_label[96];      /* the reflector in ysf.conf: its number and name from the list, else host:port */
+static void         cur_refresh(void);
+static void         recent_add(const char *host, int port);
+static void         conf_host(char *host, size_t hn, int *port);
+static bool         conf_flag(const char *key);
+static bool         conf_put(const char *key, const char *val);
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -127,7 +141,10 @@ static uint64_t now_ms(void) {
 /* One line of the pen test helper's */
 static void line(char *text) {
     if (!strncmp(text, "ambe ", 5)) snprintf(ambe_msg, sizeof(ambe_msg), "%s", text + 5);
-    else if (!strncmp(text, "list ok", 7)) snprintf(ambe_msg, sizeof(ambe_msg), "%s: %s", _("Reflector list"), text + 8);
+    else if (!strncmp(text, "list ok", 7)) {
+        snprintf(ambe_msg, sizeof(ambe_msg), "%s: %s", _("Reflector list"), text + 8);
+        cur_refresh();
+    }
     else if (!strncmp(text, "list error", 10))
         snprintf(ambe_msg, sizeof(ambe_msg), "%s: %s", _("Reflector list failed"), text + 11);
 }
@@ -235,6 +252,14 @@ static void reap_check(void) {
 static lv_obj_t   *hdr_live, *hdr_call, *hdr_clock, *call_lbl, *box_lbl, *time_lbl, *lvl_bar, *pen_lbl, *last_lbl,
                   *banner_name, *banner_right, *heard_hint, *heard_call, *heard_info;
 static int         heard_rows;
+static lv_obj_t   *heard_title, *wf_obj;
+static void        wf_draw_cb(lv_event_t *e);
+static void        scope_apply(void);
+static bool        scope_on;            /* SCOPE=1 in ysf.conf: the 3D scope of the voice in place of the heard list */
+static bool        beep_on;             /* BEEP=1: a soft beep when the station heard is over */
+static bool        was_talking;
+static bool        was_online;
+static lv_timer_t *wf_timer;
 static lv_timer_t *status_timer;
 static bool        was_on;
 static bool        was_tx;
@@ -256,6 +281,107 @@ static void hms(char *out, size_t n, time_t t) {
 
     localtime_r(&t, &tm);
     snprintf(out, n, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
+/* ---------- the 3D scope ----------
+ * The voice heard as the YSF-XTRA dashboard draws it: WF_ROWS spectra, the newest in front, each row a little behind
+ * and smaller than the one before it, 2 x YSF_SPEC_BINS bars (0 in the middle, 4 kHz at the edges), blue to red with
+ * the level. A row every WF_MS; while nobody talks the rows run down to nothing */
+#define WF_ROWS 8
+#define WF_MS   100
+#define WF_BARS (2 * YSF_SPEC_BINS)
+
+static uint8_t  wf[WF_ROWS][YSF_SPEC_BINS];     /* [0] the newest */
+static unsigned wf_seq;
+
+static void wf_draw_cb(lv_event_t *e) {
+    lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
+    lv_area_t      a;
+    lv_draw_rect_dsc_t d;
+
+    lv_obj_get_coords(wf_obj, &a);
+    lv_coord_t w = lv_area_get_width(&a), h = lv_area_get_height(&a), depth = h / 3, maxh = h - depth - 2;
+
+    for (int r = WF_ROWS - 1; r >= 0; r--) {            /* the back first */
+        float      persp = 1.0f - 0.25f * (float)r / (WF_ROWS - 1);
+        lv_coord_t base  = a.y2 - 1 - depth * r / (WF_ROWS - 1);
+        float      span  = (float)w * persp, pitch = span / WF_BARS;
+        lv_coord_t x0    = a.x1 + (lv_coord_t)(((float)w - span) / 2);
+        lv_coord_t bw    = pitch > 3.0f ? (lv_coord_t)(pitch - 1.5f) : 2;
+
+        for (int b = 0; b < WF_BARS; b++) {
+            int   k = b < YSF_SPEC_BINS ? YSF_SPEC_BINS - 1 - b : b - YSF_SPEC_BINS;
+            float v = (float)wf[r][k] / 255.0f;
+
+            lv_coord_t bh = 1 + (lv_coord_t)(v * (float)maxh * persp);
+            lv_coord_t x  = x0 + (lv_coord_t)(pitch * (float)b);
+
+            lv_draw_rect_dsc_init(&d);
+            d.bg_color = lv_color_hsv_to_rgb((uint16_t)(210.0f * (1.0f - v)), 90, r ? 70 + (uint8_t)(30 - 30 * r / WF_ROWS) : 100);
+            d.bg_opa   = LV_OPA_COVER;
+            lv_area_t bar = {x, base - bh, x + bw - 1, base};
+
+            lv_draw_rect(dc, &d, &bar);
+        }
+    }
+}
+
+static void wf_tick(lv_timer_t *t) {
+    uint8_t  now[YSF_SPEC_BINS];
+    unsigned seq = ysf_voice_spectrum(now);
+
+    (void)t;
+    if (!scope_on || !wf_obj) return;
+    memmove(&wf[1], &wf[0], sizeof(wf) - sizeof(wf[0]));
+    if (ys.talking && seq != wf_seq) {
+        memcpy(wf[0], now, sizeof(wf[0]));
+    } else if (ys.talking) {
+        memcpy(wf[0], wf[1], sizeof(wf[0]));
+    } else {
+        for (int k = 0; k < YSF_SPEC_BINS; k++) wf[0][k] = wf[1][k] > 40 ? (uint8_t)(wf[1][k] / 2) : 0;
+    }
+    wf_seq = seq;
+    lv_obj_invalidate(wf_obj);
+}
+
+/* The heard list or the scope: the one shown, the heading and the timer for it */
+static void scope_apply(void) {
+    if (!wf_obj) return;
+    if (scope_on) lv_obj_clear_flag(wf_obj, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(wf_obj, LV_OBJ_FLAG_HIDDEN);
+    if (scope_on) {
+        lv_obj_add_flag(heard_call, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(heard_info, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_clear_flag(heard_call, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(heard_info, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_label_set_text(heard_title, scope_on ? "SCOPE" : "HEARD");
+}
+
+static const char *scope_label(void) {
+    return scope_on ? "Show:\n3D scope" : "Show:\nheard list";
+}
+
+static void scope_cb(button_data_t *b) {
+    (void)b;
+    scope_on = !scope_on;
+    conf_put("SCOPE", scope_on ? "1" : "0");
+    memset(wf, 0, sizeof(wf));
+    scope_apply();
+    buttons_refresh(&btn_scope);
+}
+
+static const char *beep_label(void) {
+    return beep_on ? "End beep:\nOn" : "End beep:\nOff";
+}
+
+static void beep_cb(button_data_t *b) {
+    (void)b;
+    beep_on = !beep_on;
+    conf_put("BEEP", beep_on ? "1" : "0");
+    buttons_refresh(&btn_beep);
+    if (beep_on) ysf_voice_beep();      /* what it sounds like */
 }
 
 static void show(void) {
@@ -301,11 +427,12 @@ static void show(void) {
     /* the banner: the reflector, or why not */
     switch (ys.conn) {
         case YSF_ONLINE:
-            lv_label_set_text(banner_name, ys.name);
+            lv_label_set_text(banner_name, cur_label[0] ? cur_label : ys.name);
             lv_label_set_text(banner_right, ys.where);
             break;
         case YSF_CONNECTING:
-            lv_label_set_text(banner_name, _("Linking..."));
+            snprintf(buf, sizeof(buf), "%s %s", _("Linking..."), cur_label);
+            lv_label_set_text(banner_name, buf);
             lv_label_set_text(banner_right, "");
             break;
         case YSF_RETRY:
@@ -319,7 +446,8 @@ static void show(void) {
             lv_label_set_text(banner_right, "");
             break;
         default:
-            lv_label_set_text(banner_name, _("Not linked"));
+            snprintf(buf, sizeof(buf), "%s%s%s", cur_label[0] ? _("Ready: ") : _("Not linked"), cur_label[0] ? "" : "", cur_label);
+            lv_label_set_text(banner_name, buf);
             lv_label_set_text(banner_right, _("press Connect"));
             break;
     }
@@ -362,6 +490,18 @@ static void status_cb(lv_timer_t *t) {
     if (fd >= 0 && n == 0) helper_end();    /* the pen test's helper ended: its last line stays on screen */
     ysf_status(&ys);
     pos_tick();
+    bool online = ys.on && ys.conn == YSF_ONLINE;
+
+    if (online && !was_online) {        /* linked: the reflector joins the recent ones */
+        char host[64];
+        int  port;
+
+        conf_host(host, sizeof(host), &port);
+        if (host[0]) recent_add(host, port);
+    }
+    was_online = online;
+    if (was_talking && !ys.talking && !ys.tx_on && online && beep_on) ysf_voice_beep();
+    was_talking = ys.talking;
     if (ys.on != was_on) {
         was_on = ys.on;
         buttons_refresh(&btn_conn);
@@ -433,7 +573,7 @@ typedef struct {
     uint16_t port;
 } refl_t;
 
-static lv_obj_t *list_box, *list_roller, *list_title;
+static lv_obj_t *list_box, *list_title;
 static refl_t   *list_all;
 static int       list_total;
 static int      *list_view;         /* the rows shown: indexes into list_all */
@@ -441,8 +581,6 @@ static int       list_n;
 static char      list_filter[32];
 static bool      list_popup_num;    /* the text window open is Go to number, not Find */
 static uint64_t  list_key_ms;
-
-static buttons_page_t page_list;
 
 static void list_free(void) {
     free(list_all);
@@ -599,42 +737,223 @@ static bool ci_has(const char *hay, const char *needle) {
     return false;
 }
 
-/* The rows the filter leaves, the roller's text and the title over it; sel the entry (index in list_all) to stand on,
- * -1 the first */
-static void list_show(int sel_entry) {
-    size_t cap = (size_t)list_total * 100 + 16, len = 0;
-    char  *txt = malloc(cap);
-    int    sel = 0;
-    char   t[120];
+/* ---------- favourites and recents ----------
+ * favourites.txt and recent.txt next to ysf.conf: one reflector a line, "host port". The reflector is the host and
+ * port, so the lines stay good when a new list comes. Recent: the last REC_MAX reflectors linked to, newest first */
+#define FAV_FILE  YSF_DIR "/favourites.txt"
+#define REC_FILE  YSF_DIR "/recent.txt"
+#define FAV_MAX   64
+#define REC_MAX   12
 
-    if (!txt) return;
-    txt[0] = 0;
-    list_n = 0;
-    for (int i = 0; i < list_total; i++) {
-        const refl_t *r = &list_all[i];
+typedef struct {
+    char host[64];
+    int  port;
+} hp_t;
 
-        if (list_filter[0] && !ci_has(r->name, list_filter) && !ci_has(r->desc, list_filter) &&
-            !ci_has(r->id, list_filter))
-            continue;
-        if (i == sel_entry) sel = list_n;
-        list_view[list_n++] = i;
-        len += (size_t)snprintf(txt + len, cap - len, "%s%-6.6s %-16.16s %.40s", list_n > 1 ? "\n" : "", r->id, r->name,
-                                r->desc);
+static hp_t favs[FAV_MAX], recs[REC_MAX];
+static int  n_fav, n_rec;
+
+static int hp_load(const char *file, hp_t *out, int max) {
+    FILE *f = fopen(file, "r");
+    char  ln[160];
+    int   n = 0;
+
+    while (f && n < max && fgets(ln, sizeof(ln), f)) {
+        char host[64];
+        int  port;
+
+        if (sscanf(ln, "%63s %d", host, &port) == 2 && port > 0 && port < 65536) {
+            snprintf(out[n].host, sizeof(out[n].host), "%s", host);
+            out[n++].port = port;
+        }
     }
-    lv_roller_set_options(list_roller, txt, LV_ROLLER_MODE_NORMAL);
-    lv_roller_set_selected(list_roller, (uint16_t)sel, LV_ANIM_OFF);
-    free(txt);
-    if (list_filter[0])
-        snprintf(t, sizeof(t), "%s \"%s\": %d / %d", _("Reflectors matching"), list_filter, list_n, list_total);
+    if (f) fclose(f);
+    return n;
+}
+
+static void hp_save(const char *file, const hp_t *a, int n) {
+    char  tmp[96];
+    FILE *f;
+
+    mkdir(YSF_DIR, 0755);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", file);
+    f = fopen(tmp, "w");
+    if (!f) return;
+    for (int i = 0; i < n; i++) fprintf(f, "%s %d\n", a[i].host, a[i].port);
+    if (fclose(f) == 0) rename(tmp, file);
+}
+
+static int hp_find(const hp_t *a, int n, const char *host, int port) {
+    for (int i = 0; i < n; i++)
+        if (a[i].port == port && !strcmp(a[i].host, host)) return i;
+    return -1;
+}
+
+static void recent_add(const char *host, int port) {
+    int at;
+
+    n_rec = hp_load(REC_FILE, recs, REC_MAX);
+    at    = hp_find(recs, n_rec, host, port);
+    if (at == 0) return;
+    if (at < 0) {
+        if (n_rec == REC_MAX) n_rec--;
+        at = n_rec++;
+    }
+    memmove(&recs[1], &recs[0], sizeof(hp_t) * (size_t)at);
+    snprintf(recs[0].host, sizeof(recs[0].host), "%s", host);
+    recs[0].port = port;
+    hp_save(REC_FILE, recs, n_rec);
+}
+
+/* The number and name of the reflector in ysf.conf, from the list file: what the window says it is linked to */
+static void cur_refresh(void) {
+    char  host[64], ln[512];
+    int   port;
+    FILE *f;
+
+    conf_host(host, sizeof(host), &port);
+    cur_label[0] = 0;
+    if (!host[0]) return;
+    snprintf(cur_label, sizeof(cur_label), "%s:%d", host, port);
+    f = fopen(LIST_FILE, "r");
+    while (f && fgets(ln, sizeof(ln), f)) {
+        char *fld[6] = {0};
+        int   nf = 0;
+
+        ln[strcspn(ln, "\r\n")] = 0;
+        if (ln[0] == '#' || !ln[0]) continue;
+        for (char *p = ln; nf < 6; nf++) {
+            fld[nf] = p;
+            p       = strchr(p, ';');
+            if (!p) {
+                nf++;
+                break;
+            }
+            *p++ = 0;
+        }
+        if (nf >= 5 && !strcmp(fld[3], host) && atoi(fld[4]) == port) {
+            snprintf(cur_label, sizeof(cur_label), "%s %s", fld[0], fld[1]);
+            break;
+        }
+        if (nf == 4 && !strcmp(fld[2], host) && atoi(fld[3]) == port) {
+            snprintf(cur_label, sizeof(cur_label), "%s", fld[0]);
+            break;
+        }
+    }
+    if (f) fclose(f);
+}
+
+/* ---------- the picker ----------
+ * Fixed rows (LIST_ROWS_MAX at most) that are redrawn from the view: a row is a number, a name and a description. The
+ * view is every reflector A to Z, the favourites (A to Z) or the recent ones (newest first), narrowed by Find. */
+#define LIST_ROWS_MAX 12
+#define ROW_H         30
+
+enum { V_ALL, V_FAV, V_REC, V_N };
+
+static int       list_mode, list_sel, list_top, list_rows;
+static lv_obj_t *row_bg[LIST_ROWS_MAX], *row_mark[LIST_ROWS_MAX], *row_id[LIST_ROWS_MAX], *row_name[LIST_ROWS_MAX],
+                *row_desc[LIST_ROWS_MAX];
+
+static const char *view_label(void) {
+    return list_mode == V_FAV ? "View:\nFavourites" : list_mode == V_REC ? "View:\nRecent" : "View:\nAll";
+}
+
+static bool list_cur_fav(void) {
+    return list_n && list_sel < list_n && hp_find(favs, n_fav, list_all[list_view[list_sel]].host,
+                                                  list_all[list_view[list_sel]].port) >= 0;
+}
+
+static const char *fav_label(void) {
+    return list_cur_fav() ? "Remove\nfavourite" : "Add\nfavourite";
+}
+
+static button_data_t btn_view;
+static button_data_t btn_fav;
+
+static void list_draw(void) {
+    char t[120];
+
+    if (!list_box) return;
+    for (int r = 0; r < list_rows; r++) {
+        int i = list_top + r;
+
+        if (i >= list_n) {
+            lv_obj_add_flag(row_bg[r], LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        const refl_t *e   = &list_all[list_view[i]];
+        bool          sel = i == list_sel;
+        lv_color_t    c   = sel ? TC(text_value) : TC(text);
+
+        lv_obj_clear_flag(row_bg[r], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_bg_opa(row_bg[r], sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(row_mark[r], sel ? TC(text_value) : TC(err_strong), 0);
+        lv_obj_set_style_text_color(row_id[r], sel ? TC(text_value) : TC(info), 0);
+        lv_obj_set_style_text_color(row_name[r], c, 0);
+        lv_obj_set_style_text_color(row_desc[r], sel ? TC(text_value) : TC(text_dim), 0);
+        lv_label_set_text(row_mark[r], hp_find(favs, n_fav, e->host, e->port) >= 0 ? "*" : "");
+        lv_label_set_text(row_id[r], e->id);
+        lv_label_set_text(row_name[r], e->name);
+        lv_label_set_text(row_desc[r], e->desc);
+    }
+    const char *what = list_mode == V_FAV ? _("Favourites") : list_mode == V_REC ? _("Recent") : _("Reflectors, A to Z");
+
+    if (!list_n && !list_filter[0] && list_mode == V_FAV)
+        snprintf(t, sizeof(t), "%s: %s", what, _("none yet: pick one, then Add favourite (page 2)"));
+    else if (!list_n && !list_filter[0] && list_mode == V_REC)
+        snprintf(t, sizeof(t), "%s: %s", what, _("none yet: they appear once you link"));
+    else if (list_filter[0])
+        snprintf(t, sizeof(t), "%s - \"%s\": %d / %d", what, list_filter, list_n ? list_sel + 1 : 0, list_n);
     else
-        snprintf(t, sizeof(t), "%s: %d", _("Reflectors, A to Z"), list_total);
+        snprintf(t, sizeof(t), "%s: %d / %d", what, list_n ? list_sel + 1 : 0, list_n);
     lv_label_set_text(list_title, t);
+}
+
+static void list_view_load(void) {
+    list_n = 0;
+    if (list_mode == V_REC) {
+        for (int k = 0; k < n_rec; k++)
+            for (int i = 0; i < list_total; i++)
+                if (list_all[i].port == recs[k].port && !strcmp(list_all[i].host, recs[k].host)) {
+                    list_view[list_n++] = i;
+                    break;
+                }
+    } else {
+        for (int i = 0; i < list_total; i++)
+            if (list_mode == V_ALL || hp_find(favs, n_fav, list_all[i].host, list_all[i].port) >= 0)
+                list_view[list_n++] = i;
+    }
+    if (!list_filter[0]) return;
+    int k = 0;
+
+    for (int i = 0; i < list_n; i++) {
+        const refl_t *r = &list_all[list_view[i]];
+
+        if (ci_has(r->name, list_filter) || ci_has(r->desc, list_filter) || ci_has(r->id, list_filter))
+            list_view[k++] = list_view[i];
+    }
+    list_n = k;
+}
+
+/* The view as the mode and the filter make it; sel_entry (an index in list_all) is stood on, -1 the first */
+static void list_show(int sel_entry) {
+    list_view_load();
+    list_sel = 0;
+    for (int i = 0; i < list_n && sel_entry >= 0; i++)
+        if (list_view[i] == sel_entry) list_sel = i;
+    list_top = list_sel - list_rows / 2;
+    if (list_top > list_n - list_rows) list_top = list_n - list_rows;
+    if (list_top < 0) list_top = 0;
+    list_draw();
+    buttons_refresh(&btn_view);
+    buttons_refresh(&btn_fav);
 }
 
 static void list_close(bool page) {
     if (!list_box) return;
     lv_obj_del(list_box);
-    list_box = list_roller = list_title = NULL;
+    list_box = list_title = NULL;
     list_free();
     if (page) buttons_load_page(&page_1);
 }
@@ -653,15 +972,16 @@ static bool popup_ok_cb(void) {
 
     snprintf(txt, sizeof(txt), "%s", textarea_window_get());
     for (char *e = txt + strlen(txt); e > txt && (e[-1] == ' ' || e[-1] == '\t'); e--) e[-1] = 0;
-    if (list_box && txt[0]) {
+    if (list_box) {
         if (list_popup_num) {
             int want = atoi(txt), at = -1;
 
-            for (int i = 0; i < list_total && at < 0; i++)
+            for (int i = 0; i < list_total && at < 0 && txt[0]; i++)
                 if (list_all[i].id[0] && atoi(list_all[i].id) == want) at = i;
-            if (at < 0) {
+            if (at < 0 && txt[0]) {
                 msg_update_text_fmt("YSF: %s %d", _("no reflector number"), want);
-            } else {
+            } else if (at >= 0) {
+                list_mode      = V_ALL;
                 list_filter[0] = 0;
                 list_show(at);
             }
@@ -669,9 +989,9 @@ static bool popup_ok_cb(void) {
             char keep[sizeof(list_filter)];
 
             snprintf(keep, sizeof(keep), "%s", list_filter);
-            snprintf(list_filter, sizeof(list_filter), "%s", txt);
+            snprintf(list_filter, sizeof(list_filter), "%s", txt);     /* nothing typed: the whole view again */
             list_show(-1);
-            if (!list_n) {
+            if (!list_n && txt[0]) {
                 msg_update_text_fmt("YSF: %s \"%s\"", _("nothing matches"), txt);
                 snprintf(list_filter, sizeof(list_filter), "%s", keep);
                 list_show(-1);
@@ -698,21 +1018,22 @@ static void popup_open(bool num) {
 }
 
 static void list_choose(void) {
-    int sel = list_roller ? lv_roller_get_selected(list_roller) : -1;
-
-    if (sel < 0 || sel >= list_n) return;
-    const refl_t *r = &list_all[list_view[sel]];
-    char          host[64];
+    if (!list_box || list_sel < 0 || list_sel >= list_n) return;
+    const refl_t *r = &list_all[list_view[list_sel]];
+    char          host[64], name[80];
     int           port = r->port;
 
     snprintf(host, sizeof(host), "%s", r->host);
+    snprintf(name, sizeof(name), "%s %s", r->id, r->name);
     if (!conf_set(host, port)) {
         msg_update_text_fmt("YSF: %s", _("could not write ysf.conf"));
         return;
     }
+    recent_add(host, port);
     list_close(true);
+    cur_refresh();
     if (ys.on) ysf_disconnect();
-    msg_update_text_fmt("YSF: %s %s:%d, %s", _("reflector set to"), host, port, _("press Connect"));
+    msg_update_text_fmt("YSF: %s %s, %s", _("reflector set to"), name, _("press Connect"));
     status_cb(NULL);
 }
 
@@ -721,34 +1042,95 @@ static void num_cb(button_data_t *b) { (void)b; popup_open(true); }
 static void pick_cb(button_data_t *b) { (void)b; list_choose(); }
 static void close_cb(button_data_t *b) { (void)b; list_close(true); }
 
-static void all_cb(button_data_t *b) {
+static void view_cb(button_data_t *b) {
     (void)b;
     if (!list_box) return;
-    int cur = list_n ? list_view[lv_roller_get_selected(list_roller)] : -1;
+    int cur = list_n ? list_view[list_sel] : -1;
 
+    list_mode      = (list_mode + 1) % V_N;
     list_filter[0] = 0;
     list_show(cur);
 }
 
+static void fav_cb(button_data_t *b) {
+    (void)b;
+    if (!list_box || !list_n) return;
+    const refl_t *r  = &list_all[list_view[list_sel]];
+    int           at = hp_find(favs, n_fav, r->host, r->port);
+    int           keep = list_view[list_sel];
+
+    if (at >= 0) {
+        memmove(&favs[at], &favs[at + 1], sizeof(hp_t) * (size_t)(n_fav - at - 1));
+        n_fav--;
+        msg_update_text_fmt("YSF: %s %s", r->name, _("removed from the favourites"));
+    } else if (n_fav < FAV_MAX) {
+        snprintf(favs[n_fav].host, sizeof(favs[n_fav].host), "%s", r->host);
+        favs[n_fav++].port = r->port;
+        msg_update_text_fmt("YSF: %s %s", r->name, _("is a favourite"));
+    } else {
+        msg_update_text_fmt("YSF: %s", _("the favourites are full"));
+        return;
+    }
+    hp_save(FAV_FILE, favs, n_fav);
+    list_show(keep);
+}
+
 static button_data_t btn_find  = {.type = BTN_TEXT, .label = "Find\nname", .press = find_cb};
 static button_data_t btn_num   = {.type = BTN_TEXT, .label = "Go to\nnumber", .press = num_cb};
-static button_data_t btn_all   = {.type = BTN_TEXT, .label = "Show\nall", .press = all_cb};
+static button_data_t btn_view  = {.type = BTN_TEXT_FN, .label_fn = view_label, .press = view_cb};
 static button_data_t btn_pick  = {.type = BTN_TEXT, .label = "Choose", .press = pick_cb};
+static button_data_t btn_fav   = {.type = BTN_TEXT_FN, .label_fn = fav_label, .press = fav_cb};
 static button_data_t btn_close = {.type = BTN_TEXT, .label = "Close", .press = close_cb};
 
-static buttons_page_t page_list = {{&btn_find, &btn_num, &btn_all, &btn_pick, &btn_close}};
+static buttons_page_t page_l1, page_l2;
+
+static button_data_t btn_pagel1 = {.type = BTN_TEXT, .label = "(List 1:2)", .press = button_next_page_cb,
+                                   .hold = button_prev_page_cb, .next = &page_l2, .prev = &page_l2};
+static button_data_t btn_pagel2 = {.type = BTN_TEXT, .label = "(List 2:2)", .press = button_next_page_cb,
+                                   .hold = button_prev_page_cb, .next = &page_l1, .prev = &page_l1};
+
+static buttons_page_t page_l1 = {{&btn_find, &btn_num, &btn_view, &btn_pick, &btn_pagel1}};
+static buttons_page_t page_l2 = {{&btn_fav, &btn_close, NULL, NULL, &btn_pagel2}};
 
 /* The turn: one row, ten when it is turned fast */
 static void list_step(int dir) {
-    int      sel  = lv_roller_get_selected(list_roller);
     uint64_t t    = now_ms();
     int      step = (t - list_key_ms < 120) ? 10 : 1;
 
     list_key_ms = t;
-    sel += dir * step;
-    if (sel < 0) sel = 0;
-    if (sel >= list_n) sel = list_n - 1;
-    lv_roller_set_selected(list_roller, (uint16_t)sel, LV_ANIM_OFF);
+    if (!list_n) return;
+    list_sel += dir * step;
+    if (list_sel < 0) list_sel = 0;
+    if (list_sel >= list_n) list_sel = list_n - 1;
+    if (list_sel < list_top) list_top = list_sel;
+    if (list_sel >= list_top + list_rows) list_top = list_sel - list_rows + 1;
+    list_draw();
+    buttons_refresh(&btn_fav);
+}
+
+/* A touch on a row: the row is picked, a second touch on it chooses it */
+static void row_click_cb(lv_event_t *e) {
+    int r = (int)(intptr_t)lv_event_get_user_data(e), i = list_top + r;
+
+    if (!list_box || i >= list_n) return;
+    if (i == list_sel) {
+        list_choose();
+        return;
+    }
+    list_sel = i;
+    list_draw();
+    buttons_refresh(&btn_fav);
+}
+
+static lv_obj_t *row_label(lv_obj_t *parent, lv_coord_t x, lv_coord_t w) {
+    lv_obj_t *l = lv_label_create(parent);
+
+    lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(l, w);
+    lv_obj_set_style_text_font(l, &sony_22, 0);
+    lv_obj_set_pos(l, x, 2);
+    lv_label_set_text(l, "");
+    return l;
 }
 
 static void list_open(void) {
@@ -760,6 +1142,13 @@ static void list_open(void) {
         msg_update_text_fmt("YSF: %s", _("no reflector list, linking to ysf.conf (Get list fetches one)"));
         return;
     }
+    n_fav     = hp_load(FAV_FILE, favs, FAV_MAX);
+    n_rec     = hp_load(REC_FILE, recs, REC_MAX);
+    list_mode = V_ALL;
+    list_rows = (DIALOG_H - 34) / ROW_H;
+    if (list_rows > LIST_ROWS_MAX) list_rows = LIST_ROWS_MAX;
+    if (list_rows < 3) list_rows = 3;
+
     list_box = lv_obj_create(dialog.obj);
     lv_obj_remove_style_all(list_box);
     lv_obj_set_pos(list_box, 0, 0);
@@ -773,24 +1162,32 @@ static void list_open(void) {
     lv_obj_set_style_text_color(list_title, TC(info), 0);
     lv_obj_set_width(list_title, DIALOG_W - 28);
     lv_label_set_long_mode(list_title, LV_LABEL_LONG_CLIP);
-    lv_obj_set_pos(list_title, 14, 6);
+    lv_obj_set_pos(list_title, 14, 5);
 
-    list_roller = lv_roller_create(list_box);
-    lv_obj_set_style_text_font(list_roller, &sony_22, 0);
-    lv_obj_set_style_text_color(list_roller, TC(text), 0);
-    lv_obj_set_style_bg_color(list_roller, TC(panel), 0);
-    lv_obj_set_style_bg_color(list_roller, TC(info), LV_PART_SELECTED);
-    lv_obj_set_style_text_color(list_roller, TC(text_value), LV_PART_SELECTED);
-    lv_obj_set_style_border_width(list_roller, 0, 0);
-    lv_obj_set_pos(list_roller, 14, 36);
-    lv_obj_set_size(list_roller, DIALOG_W - 28, DIALOG_H - 46);
-    lv_roller_set_visible_row_count(list_roller, (DIALOG_H - 46) / 30);
+    for (int r = 0; r < list_rows; r++) {
+        lv_obj_t *o = lv_obj_create(list_box);
+
+        lv_obj_remove_style_all(o);
+        lv_obj_set_pos(o, 6, 32 + r * ROW_H);
+        lv_obj_set_size(o, DIALOG_W - 12, ROW_H - 2);
+        lv_obj_set_style_bg_color(o, TC(info), 0);
+        lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_radius(o, 3, 0);
+        lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(o, row_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)r);
+        row_bg[r]   = o;
+        row_mark[r] = row_label(o, 4, 18);
+        row_id[r]   = row_label(o, 24, 74);
+        row_name[r] = row_label(o, 104, 330);
+        row_desc[r] = row_label(o, 440, DIALOG_W - 12 - 446);
+    }
 
     conf_host(cur, sizeof(cur), &cport);
     for (int i = 0; i < list_total && at < 0; i++)
         if (!strcmp(list_all[i].host, cur) && list_all[i].port == cport) at = i;
     list_show(at);
-    buttons_load_page(&page_list);
+    buttons_load_page(&page_l1);
 }
 
 /* ---------- the position ----------
@@ -978,7 +1375,8 @@ static void build(void) {
     banner_name  = text(14, 172, w - 260, &sony_26, TC(text_value), LV_TEXT_ALIGN_LEFT);
     banner_right = text(w - 250, 176, 236, &sony_20, TC(text_value), LV_TEXT_ALIGN_RIGHT);
 
-    lv_label_set_text(text(14, 208, 160, &sony_20, TC(err_strong), LV_TEXT_ALIGN_LEFT), "HEARD");
+    heard_title = text(14, 208, 160, &sony_20, TC(err_strong), LV_TEXT_ALIGN_LEFT);
+    lv_label_set_text(heard_title, "HEARD");
     heard_hint = text(w - 340, 208, 326, &sony_18, TC(text_dim), LV_TEXT_ALIGN_RIGHT);
 
     heard_rows = (DIALOG_H - 236) / 27;
@@ -988,11 +1386,24 @@ static void build(void) {
     heard_info = text(w - 380, 234, 366, &sony_22, TC(text_dim), LV_TEXT_ALIGN_RIGHT);
     lv_obj_set_style_text_line_space(heard_call, 3, 0);
     lv_obj_set_style_text_line_space(heard_info, 3, 0);
+
+    wf_obj = lv_obj_create(dialog.obj);
+    lv_obj_remove_style_all(wf_obj);
+    lv_obj_set_pos(wf_obj, 8, 232);
+    lv_obj_set_size(wf_obj, w - 16, DIALOG_H - 234);
+    lv_obj_clear_flag(wf_obj, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(wf_obj, wf_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+    scope_apply();
 }
 
 static void construct_cb(lv_obj_t *parent) {
     dialog.obj = dialog_init(parent);
     pos_on         = conf_flag("POS");
+    scope_on       = conf_flag("SCOPE");
+    beep_on        = conf_flag("BEEP");
+    was_talking = was_online = false;
+    memset(wf, 0, sizeof(wf));
+    cur_refresh();
     pos_src[0]     = 0;
     pos_was_online = false;
     buttons_load_page(&page_1);
@@ -1010,6 +1421,7 @@ static void construct_cb(lv_obj_t *parent) {
     was_on = ys.on;
     was_tx = ys.tx_on;
     status_timer = lv_timer_create(status_cb, STATUS_MS, NULL);
+    wf_timer     = lv_timer_create(wf_tick, WF_MS, NULL);
     status_cb(NULL);
 }
 
@@ -1019,6 +1431,9 @@ static void destruct_cb(void) {
     ysf_voice_stop();
     if (status_timer) lv_timer_del(status_timer);
     status_timer = NULL;
+    if (wf_timer) lv_timer_del(wf_timer);
+    wf_timer = NULL;
+    wf_obj   = NULL;
     helper_end();
     for (uint64_t t0 = now_ms(); reaping > 0 && now_ms() - t0 < 1500;) {    /* its unlink is quick */
         if (waitpid(reaping, NULL, WNOHANG) == reaping) reaping = -1;
@@ -1026,7 +1441,7 @@ static void destruct_cb(void) {
     }
     reap_check();
     list_free();
-    list_box = list_roller = list_title = NULL;
+    list_box = list_title = NULL;
     lv_group_remove_obj(dialog.obj);
     call_lbl = NULL;
 }

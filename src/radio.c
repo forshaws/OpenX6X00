@@ -874,10 +874,45 @@ void radio_set_tci_mute(bool on) {
     radio_vol_refresh();
 }
 
+/* The Bluetooth headphones' sink muted or not: their feed is a loopback of the radio's audio input, which carries the
+ * mic while an over goes out on an internet link, so the operator would hear their own voice in them */
+#define BT_SINKS_MUTE(v) \
+    "for s in $(pactl list short sinks | awk '$2 ~ /^bluez_sink[.]/ {print $2}'); do pactl set-sink-mute $s " v "; done"
+#define BT_UNMUTE_MS 800        /* the loopback's delay: what is still in it goes by first */
+
+static lv_timer_t *bt_unmute_timer;
+static bool        bt_muted;
+
+static void bt_unmute_cb(lv_timer_t *t) {
+    (void)t;
+    bt_unmute_timer = NULL;
+    if (link_talk || !bt_muted) return;
+    bt_muted = false;
+    sh_run(BT_SINKS_MUTE("0"), NULL, NULL);
+}
+
+static void bt_link_talk(bool on) {
+    if (access("/tmp/btaudio-hp", F_OK) != 0 && !bt_muted) return;     /* no headphones connected */
+    if (on) {
+        if (bt_unmute_timer) {
+            lv_timer_del(bt_unmute_timer);
+            bt_unmute_timer = NULL;
+        }
+        if (!bt_muted) {
+            bt_muted = true;
+            sh_run(BT_SINKS_MUTE("1"), NULL, NULL);
+        }
+    } else if (bt_muted && !bt_unmute_timer) {
+        bt_unmute_timer = lv_timer_create(bt_unmute_cb, BT_UNMUTE_MS, NULL);
+        lv_timer_set_repeat_count(bt_unmute_timer, 1);
+    }
+}
+
 void radio_set_link_talk(bool on) {
     if (link_talk == on) return;
     link_talk = on;
     radio_vol_refresh();
+    bt_link_talk(on);
 }
 
 void radio_set_scan_mute(bool on) {
