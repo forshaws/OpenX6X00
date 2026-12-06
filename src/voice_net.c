@@ -209,11 +209,20 @@ void vnet_send(const char *line) {
     pthread_mutex_unlock(&fd_lock);
 }
 
+static _Atomic(void (*)(const int16_t *, int)) audio_tap;
+
+void vnet_set_audio_tap(void (*fn)(const int16_t *pcm, int n)) {
+    atomic_store(&audio_tap, fn);
+}
+
 static void send_audio(const int16_t *pcm, int m) {
     uint8_t rec[1 + 2 * 1024];
 
     if (m <= 0) return;
     if (m > 1024) m = 1024;
+    void (*tap)(const int16_t *, int) = atomic_load(&audio_tap);
+
+    if (tap) tap(pcm, m);
     rec[0] = 0;
     memcpy(rec + 1, pcm, 2 * (size_t)m);
     pthread_mutex_lock(&fd_lock);

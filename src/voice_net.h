@@ -107,6 +107,8 @@ void vnet_gave_up(void);                /* the helper gave up: not started again
 void vnet_notice(const char *text);     /* said once on the screen, from the window's timer */
 void vnet_send(const char *line);       /* a line to the helper */
 void vnet_send_audio(const int16_t *pcm, int n);    /* the user's message from a Bluetooth mic, 16 kHz */
+/* A look at the audio that goes to the helper (16 kHz, the audio thread): for a scope. NULL none */
+void vnet_set_audio_tap(void (*fn)(const int16_t *pcm, int n));
 
 /* The audio thread (dsp.cpp): the hand mic while the user's message from it is sent; the receiver's audio for the
  * link's squelch and its messages to the network */

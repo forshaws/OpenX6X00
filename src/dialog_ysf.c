@@ -293,6 +293,7 @@ static void hms(char *out, size_t n, time_t t) {
 
 static uint8_t  wf[WF_ROWS][YSF_SPEC_BINS];     /* [0] the newest */
 static unsigned wf_seq;
+static bool     wf_was_tx;
 
 static void wf_draw_cb(lv_event_t *e) {
     lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
@@ -328,14 +329,20 @@ static void wf_draw_cb(lv_event_t *e) {
 
 static void wf_tick(lv_timer_t *t) {
     uint8_t  now[YSF_SPEC_BINS];
-    unsigned seq = ysf_voice_spectrum(now);
+    unsigned seq = ysf_voice_spectrum(now, ys.tx_on);
+    bool     live = ys.tx_on || ys.talking;
 
     (void)t;
     if (!scope_on || !wf_obj) return;
+    if (ys.tx_on != wf_was_tx) {                /* the source changes: a clean start */
+        wf_was_tx = ys.tx_on;
+        memset(wf, 0, sizeof(wf));
+        lv_label_set_text(heard_title, ys.tx_on ? "SCOPE  TX" : "SCOPE");
+    }
     memmove(&wf[1], &wf[0], sizeof(wf) - sizeof(wf[0]));
-    if (ys.talking && seq != wf_seq) {
+    if (live && seq != wf_seq) {
         memcpy(wf[0], now, sizeof(wf[0]));
-    } else if (ys.talking) {
+    } else if (live) {
         memcpy(wf[0], wf[1], sizeof(wf[0]));
     } else {
         for (int k = 0; k < YSF_SPEC_BINS; k++) wf[0][k] = wf[1][k] > 40 ? (uint8_t)(wf[1][k] / 2) : 0;
@@ -1420,6 +1427,8 @@ static void construct_cb(lv_obj_t *parent) {
     ysf_status(&ys);
     was_on = ys.on;
     was_tx = ys.tx_on;
+    vnet_set_audio_tap(ysf_voice_tx_tap);
+    wf_was_tx    = false;
     status_timer = lv_timer_create(status_cb, STATUS_MS, NULL);
     wf_timer     = lv_timer_create(wf_tick, WF_MS, NULL);
     status_cb(NULL);
@@ -1431,6 +1440,7 @@ static void destruct_cb(void) {
     ysf_voice_stop();
     if (status_timer) lv_timer_del(status_timer);
     status_timer = NULL;
+    vnet_set_audio_tap(NULL);
     if (wf_timer) lv_timer_del(wf_timer);
     wf_timer = NULL;
     wf_obj   = NULL;

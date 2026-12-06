@@ -57,8 +57,8 @@ static bool            thread_live;
 static atomic_bool     running;
 static atomic_int      level;           /* 0..100 */
 static atomic_bool     beep_req;        /* a soft two-note beep after the station's over */
-static uint8_t         spec[YSF_SPEC_BINS];     /* the last packet's spectrum, 0..255, 125 Hz a bin from 0 */
-static atomic_uint     spec_seq;
+static uint8_t         spec[2][YSF_SPEC_BINS];  /* the last packet's spectrum, 0..255, 125 Hz a bin from 0: heard, mic */
+static atomic_uint     spec_seq[2];
 
 static bool keep_listening(void) {
     return atomic_load(&running) && radio_get_state() == RADIO_RX && !radio_get_modem() && !radio_get_ptt();
@@ -105,7 +105,7 @@ static void call_over(player_t *p) {
 static void emit(player_t *p, uint64_t now);
 
 /* The packet's spectrum: YSF_SPEC_BINS Goertzel bins of 125 Hz (0 to 4 kHz), Hann windowed, in dB over 50 dB */
-static void spectrum(const float *x) {
+static void spectrum(const float *x, int which) {
     static float win[PACKET_PCM];
     uint8_t      m[YSF_SPEC_BINS];
 
@@ -125,8 +125,28 @@ static void spectrum(const float *x) {
 
         m[k] = (uint8_t)(v < 0 ? 0 : v > 1 ? 255 : v * 255.0f);
     }
-    memcpy(spec, m, sizeof(spec));
-    atomic_fetch_add(&spec_seq, 1);
+    memcpy(spec[which], m, sizeof(m));
+    atomic_fetch_add(&spec_seq[which], 1);
+}
+
+/* The mic's audio at 16 kHz: pairs averaged to 8 kHz, a packet's worth (800) at a time */
+void ysf_voice_tx_tap(const int16_t *pcm, int n) {
+    static float x[PACKET_PCM];
+    static int   fill;
+    static int   odd = -100000;
+
+    for (int i = 0; i < n; i++) {
+        if (odd == -100000) {
+            odd = pcm[i];
+            continue;
+        }
+        x[fill++] = (float)(odd + pcm[i]) / 65536.0f;
+        odd       = -100000;
+        if (fill == PACKET_PCM) {
+            spectrum(x, 1);
+            fill = 0;
+        }
+    }
 }
 
 /* A soft rising two-note beep at about -20 dB: 50 ms of 880 Hz, then 50 ms of 1320 Hz, edges ramped */
@@ -180,7 +200,7 @@ static void play(player_t *p, const qent_t *e) {
             p->in[f * FRAME_PCM + i] = (s > 32000.0f ? 32000.0f : s < -32000.0f ? -32000.0f : s) / 32768.0f;
         }
     }
-    spectrum(p->in);
+    spectrum(p->in, 0);
     emit(p, now);
 }
 
@@ -303,9 +323,9 @@ void ysf_voice_beep(void) {
     pthread_mutex_unlock(&lock);
 }
 
-unsigned ysf_voice_spectrum(uint8_t out[YSF_SPEC_BINS]) {
-    memcpy(out, spec, YSF_SPEC_BINS);
-    return atomic_load(&spec_seq);
+unsigned ysf_voice_spectrum(uint8_t out[YSF_SPEC_BINS], bool tx) {
+    memcpy(out, spec[tx ? 1 : 0], YSF_SPEC_BINS);
+    return atomic_load(&spec_seq[tx ? 1 : 0]);
 }
 
 void ysf_voice_reset(void) {
