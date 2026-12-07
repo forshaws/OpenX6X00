@@ -17,11 +17,13 @@
 
 #include "georgie_panel.h"
 
+#include "band_keep.h"
 #include "board.h"
 #include "cb.h"
 #include "cfg/cfg_api.h"
 #include "clock.h"
 #include "dialog_cb.h"
+#include "dialog_georgie.h"
 #include "gui_styles.h"
 #include "main_call.h"
 #include "msg_box.h"
@@ -85,6 +87,7 @@ static int32_t  if_saved;
 static bool     asc_active;
 static int32_t  asc_saved;
 static float    asc_floor = NAN;
+static uint32_t asc_resume_at;
 
 /* ---- colours ---- */
 static uint32_t glass_hex(void) {
@@ -226,9 +229,8 @@ static void vseg(float x, float y, float s, float y1, float y2, float xc, float 
 }
 
 /* A digit at (x, y) units, a to g as bits 0 to 6; blank is -1, a dash is the middle bar alone */
-static void digit7(float x, float y, int bits) {
+static void digit7(float x, float y, int bits, float s) {
     static const uint8_t seven[10] = {0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f};
-    const float          s = 1.5f;
     int                  m = bits >= 0 && bits <= 9 ? seven[bits] : bits == -2 ? 0x40 : 0;
 
     hseg(x, y, s, 4, 36, 3.5f, 7, tone(m & 1));
@@ -436,108 +438,107 @@ static void read_state(gb_state_t *st) {
     scope_read(st);
 }
 
-/* ---- the display ---- */
+/* ---- the display: pixels of the screen, 800 wide, the panel as high as the buttons leave it ---- */
 static void draw_lcd(const gb_state_t *st) {
     bool tx = st->flags & GF_TX;
     int  m = st->mode;
     char s[48];
 
     /* the top row */
-    text(44, 66, "TX", tx, 36, 0);
-    /* the note: a head, a stem and a flag, always on the glass */
+    text(20, 54, "TX", tx, 46, 0);
     {
-        lv_color_t c = tone(true);
+        lv_color_t c = tone(true);    /* the note, always on the glass */
 
-        rectu(160, 57, 168, 63, c);
-        seg(167.5f, 60, 167.5f, 44, 2, c);
-        seg(167.5f, 44, 172, 50, 2, c);
+        rectu(112, 40, 124, 50, c);
+        seg(123.5f, 46, 123.5f, 18, 3, c);
+        seg(123.5f, 18, 133, 28, 3, c);
     }
-    text(206, 53, "BP", st->ind & 1 << GI_DNF, 15, 0);
-    text(244, 53, "IF-10", st->flags & GF_IFSHIFT, 13, 0);
+    text(150, 52, "BP", st->ind & 1 << GI_DNF, 22, 0);
+    text(200, 52, "IF-10", st->flags & GF_IFSHIFT, 20, 0);
     {
         bool       asc = st->flags & GF_ASC;
         lv_color_t c   = tone(asc);
 
-        ringu(304, 40, 348, 66, 13, c);
-        text(326, 59, "ASC", asc, 15, 1);
+        ringu(290, 24, 366, 60, 18, c);
+        text(328, 52, "ASC", asc, 22, 1);
     }
-    text(362, 58, "AM", m == radio_mode_am || m == radio_mode_sam, 19, 0);
-    text(396, 58, "FM", mode_fm(m), 19, 0);
-    text(430, 58, "USB", m == radio_mode_usb, 19, 0);
-    text(470, 58, "LSB", m == radio_mode_lsb, 19, 0);
-    text(364, 80, "ANL NB", st->ind & 1 << GI_NB, 15, 0);
-    text(366, 100, "HI-CUT", st->ind & 1 << GI_NR, 15, 0);
-    text(398, 120, "NG", st->ind & 1 << GI_VOX, 15, 0);
+    if (st->mfk != GM_NORMAL) {
+        static const char *const tag[GM_STATES] = {"", "BAND", "COLOUR", "CLAR", "ASC"};
 
-    /* the bars */
+        text(380, 52, tag[st->mfk], true, 22, 0);
+    }
+
+    /* the mode and the indicators */
+    text(20, 96, "AM", m == radio_mode_am || m == radio_mode_sam, 30, 0);
+    text(90, 96, "FM", mode_fm(m), 30, 0);
+    text(160, 96, "USB", m == radio_mode_usb, 30, 0);
+    text(240, 96, "LSB", m == radio_mode_lsb, 30, 0);
+    text(20, 126, "ANL NB", st->ind & 1 << GI_NB, 22, 0);
+    text(120, 126, "HI-CUT", st->ind & 1 << GI_NR, 22, 0);
+    text(226, 126, "NG", st->ind & 1 << GI_VOX, 22, 0);
+
+    /* the bars, 28 segments: S, RF power, and the ALC where the CB set has its microphone gain */
     {
         const struct { const char *nm; int top, h, ly, lit; } row[3] = {
-            {"SRF1", 84, 18, 80, st->sbars}, {"RF PWR", 128, 12, 124, st->pbars}, {"MIC GAIN", 162, 12, 158, st->mbars}};
+            {"SRF1", 164, 32, 158, st->sbars}, {"RF PWR", 230, 24, 224, st->pbars}, {"MIC GAIN", 288, 24, 282, st->mbars}};
 
         for (int k = 0; k < 3; k++) {
             for (int i = 0; i < METER_N; i++) {
-                float x = 63.5f + i * 9.85f;
+                float x = 20 + i * 15.0f;
 
-                rectu(x - 3, row[k].top, x + 3, row[k].top + row[k].h, tone(i < row[k].lit));
+                rectu(x, row[k].top, x + 11, row[k].top + row[k].h, tone(i < row[k].lit));
             }
-            text(62, row[k].ly, row[k].nm, true, 11, 0);
-            if (k > 0) text(333, row[k].ly, "MAX", true, 11, 2);
+            text(20, row[k].ly, row[k].nm, true, 20, 0);
+            if (k > 0) text(440, row[k].ly, "MAX", true, 20, 2);
         }
         static const struct { int bar; const char *s; } sc[] = {{5, "3"}, {10, "5"}, {15, "7"}, {20, "9"}};
 
-        for (int i = 0; i < 4; i++) text(63.5f + sc[i].bar * 9.85f, 80, sc[i].s, true, 11, 1);
-        text(333, 80, "+30dB", true, 11, 2);
+        for (int i = 0; i < 4; i++) text(20 + sc[i].bar * 15.0f + 5, 158, sc[i].s, true, 20, 1);
+        text(440, 158, "+30dB", true, 20, 2);
     }
 
     /* the channel: two slanted digits, a dash for none */
     if (st->ch > 0) {
-        digit7(482, 66, st->ch / 10);
-        digit7(552, 66, st->ch % 10);
+        digit7(458, 20, st->ch / 10, 2.6f);
+        digit7(582, 20, st->ch % 10, 2.6f);
     } else {
-        digit7(482, 66, -2);
-        digit7(552, 66, -2);
+        digit7(458, 20, -2, 2.6f);
+        digit7(582, 20, -2, 2.6f);
     }
-    text14(634, 84, region_label(), 2, 3);
-    text(636, 132, "BAND", true, 10, 0);
+    text14(714, 34, region_label(), 2.6f, 4);
+    text(714, 148, "BAND", true, 20, 0);
     s[0] = band_letter[LV_CLAMP(0, st->band, BANDS - 1)];
     s[1] = 0;
-    text14(634, 138, s, 2, 3);
+    text14(714, 156, s, 2.6f, 4);
 
-    /* the frequency line: MHz to 100 Hz, then the supply, or the clarifier while it is on */
+    /* the frequency to 100 Hz, and under it the supply, or the clarifier while it is on */
     int32_t f = st->fa;
 
+    snprintf(s, sizeof(s), "%d.%04dMHz", (int)(f / 1000000), (int)(f / 100 % 10000));
+    text14(462, 232, s, 2.2f, 3);
     if (st->mfk == GM_CLAR || st->clar)
-        snprintf(s, sizeof(s), "%d.%04dMHz C%c%d.%d", (int)(f / 1000000), (int)(f / 100 % 10000), st->clar < 0 ? '-' : '+',
-                 abs(st->clar) / 1000, abs(st->clar) / 100 % 10);
+        snprintf(s, sizeof(s), "CLAR %c%d.%d", st->clar < 0 ? '-' : '+', abs(st->clar) / 1000, abs(st->clar) / 100 % 10);
     else
-        snprintf(s, sizeof(s), "%d.%04dMHz DC %d.%dV", (int)(f / 1000000), (int)(f / 100 % 10000), st->volts10 / 10,
-                 st->volts10 % 10);
-    text14(356, 190, s, 1.55f, 3);
+        snprintf(s, sizeof(s), "DC %d.%dV", st->volts10 / 10, st->volts10 % 10);
+    text14(462, 280, s, 2.2f, 3);
 
-    /* the bottom row */
-    text(62, 236, "LOCK", st->flags & GF_LOCK, 12, 0);
-    text(112, 236, "BT", false, 12, 0);
-    text(140, 236, "PA", st->ind & 1 << GI_ATU, 12, 0);
-    text(168, 236, "SCAN", st->flags & GF_SCAN, 12, 0);
-    text(212, 236, "DW", st->flags & GF_SPLIT, 12, 0);
-    text(244, 236, st->flags & GF_VFOB ? "VFO B" : "VFO A", true, 12, 0);
+    /* the bottom row of the flags */
+    text(20, 410, "LOCK", st->flags & GF_LOCK, 22, 0);
+    text(100, 410, "BT", false, 22, 0);
+    text(150, 410, "PA", st->ind & 1 << GI_ATU, 22, 0);
+    text(200, 410, "SCAN", st->flags & GF_SCAN, 22, 0);
+    text(280, 410, "DW", st->flags & GF_SPLIT, 22, 0);
+    text(340, 410, st->flags & GF_VFOB ? "VFO B" : "VFO A", true, 22, 0);
 }
 
-/* What the MFK's press has chosen, on the glass: BAND, COLOUR, CLAR or ASC */
-static void draw_state_tag(const gb_state_t *st) {
-    static const char *const tag[GM_STATES] = {"", "BAND", "COLOUR", "CLAR", "ASC"};
-
-    if (st->mfk != GM_NORMAL) text(640, 40, tag[st->mfk], true, 12, 0);
-}
-
-/* The scope: a bar for each channel scanned, the level heard, the one looked at marked */
+/* The scope: a bar for each channel scanned, the level heard there, fading, the one being looked at marked */
 static void draw_scope(const gb_state_t *st) {
     if (st->scope_n <= 0) return;
-    const int x1 = 20, x2 = 780, y2 = LCD_H + 112;
+    const int x1 = 20, x2 = 780, y1 = 328, y2 = 398;
     float     w  = (float)(x2 - x1) / st->scope_n;
 
     lv_draw_rect_dsc_t dsc;
-    lv_area_t a = {ox + x1 - 4, oy + LCD_H + 4, ox + x2 + 4, oy + y2 + 6};
+    lv_area_t a = {ox + x1 - 4, oy + y1 - 4, ox + x2 + 4, oy + y2 + 4};
 
     lv_draw_rect_dsc_init(&dsc);
     dsc.bg_opa       = LV_OPA_TRANSP;
@@ -545,7 +546,7 @@ static void draw_scope(const gb_state_t *st) {
     dsc.border_width = 2;
     lv_draw_rect(ctx, &dsc, &a);
     for (int i = 0; i < st->scope_n; i++) {
-        int        h = 4 + st->scope[i] * 92 / 40;
+        int        h = 5 + st->scope[i] * (y2 - y1 - 8) / 40;
         lv_color_t c = i == st->scope_cur ? ink() : lv_color_mix(ink(), lv_color_hex(theme_georgie_glass(st->color)), 170);
         lv_area_t  b = {ox + x1 + (int)(i * w), oy + y2 - h, ox + x1 + (int)((i + 1) * w) - (w > 4 ? 2 : 0), oy + y2};
 
@@ -558,12 +559,11 @@ static void draw_scope(const gb_state_t *st) {
 static void draw_info(const gb_state_t *st) {
     char s[24];
 
-    sx = sy = 1;
     snprintf(s, sizeof(s), "%d.%dW", st->pwr10 / 10, st->pwr10 % 10);
-    text(30, 427, s, true, 24, 0);
+    text(20, 438, s, true, 26, 0);
     snprintf(s, sizeof(s), "%02d:%02dZ", st->minute / 60, st->minute % 60);
-    text(770, 427, s, true, 24, 2);
-    if (st->call[0]) text(400, 427, st->call, true, 24, 1);
+    text(780, 438, s, true, 26, 2);
+    if (st->call[0]) text(400, 438, st->call, true, 26, 1);
 }
 
 static void draw_cb(lv_event_t *e) {
@@ -573,11 +573,8 @@ static void draw_cb(lv_event_t *e) {
     lv_obj_get_coords(panel, &a);
     ox = a.x1;
     oy = a.y1;
-    sx = 800.0f / UNITS_W;
-    sy = (float)LCD_H / UNITS_H;
-    draw_lcd(&shown);
-    draw_state_tag(&shown);
     sx = sy = 1;
+    draw_lcd(&shown);
     draw_scope(&shown);
     draw_info(&shown);
 }
@@ -606,14 +603,22 @@ static void asc_release(void) {
 /* The noise level follows the signal down at once and up slowly (not up at all over a signal, bar a creep so the
  * level can come up after a lasting change of the band), and the squelch sits over it by a margin */
 static void asc_run(const gb_state_t *st) {
-    bool on = param_i_get(cfg_gb_asc) && radio_get_state() == RADIO_RX && !mode_ssb(st->mode) &&
-              st->mode != radio_mode_cw && st->mode != radio_mode_cwr;
+    bool on = param_i_get(cfg_gb_asc) && !mode_ssb(st->mode) && st->mode != radio_mode_cw &&
+              st->mode != radio_mode_cwr && scan_state() == SCAN_STOPPED;
 
     if (!on) {
         asc_release();
         return;
     }
+    /* On the air it holds as it is, and the meter's first readings after the over are the transmitter's: left alone */
+    if (radio_get_state() != RADIO_RX) {
+        asc_resume_at = lv_tick_get() + 800;
+        return;
+    }
+    if ((int32_t)(lv_tick_get() - asc_resume_at) < 0) return;     /* still before the resume */
     float db = meter_get_db();
+
+    if (isnan(db)) return;
 
     if (!asc_active) {
         asc_saved  = param_i_get(cfg_squelch);
@@ -631,6 +636,63 @@ static void asc_run(const gb_state_t *st) {
     if (u != param_i_get(cfg_squelch)) param_i_set(cfg_squelch, u);
 }
 
+/* ---- the scan: the channels of the band, by the scanner's engine (scan.c), on this screen ---- */
+static bool        scan_mine;
+static int32_t     scan_tuned;
+static uint32_t    scan_tuned_seq, scan_seq;
+static lv_timer_t *scan_timer;
+
+static int64_t mono_ms(void) {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void scan_tune(int i) {
+    int32_t f = i >= 0 ? band_base(param_i_get(cfg_gb_band), i + 1) : 0;
+
+    if (!f) return;
+    band_keep_tune(f);
+    cparam_i_set(cfg_fg_freq, f);
+    scan_tuned     = f;
+    scan_tuned_seq = meter_seq();
+}
+
+static void scan_timer_cb(lv_timer_t *t) {
+    int64_t      now = mono_ms();
+    scan_state_t was = scan_state();
+
+    if (!scan_mine) return;
+    if (was == SCAN_STOPPED) {
+        scan_mine = false;
+        radio_set_scan_mute(false);
+        return;
+    }
+    if (scan_tuned && cparam_i_get(cfg_fg_freq) != scan_tuned && was != SCAN_PAUSED) {
+        scan_pause(true, now);          /* tuned by hand: stay there */
+    } else if (radio_get_state() != RADIO_RX) {
+        scan_touch(now);                /* on the air: its hang from the end of the over, no retune */
+    } else {
+        uint32_t seq = meter_seq();
+
+        if (seq != scan_seq) {          /* each reading once, not the first after a retune (the meter's frame is the old one's) */
+            scan_seq = seq;
+            if (seq - scan_tuned_seq >= 2) scan_reading(now, meter_get_db());
+        }
+        scan_tune(scan_tick(now, time(NULL)));
+    }
+    radio_set_scan_mute(scan_state() == SCAN_SEEKING);
+}
+
+static void scan_end(void) {
+    if (scan_mine) {
+        scan_stop();
+        radio_set_scan_mute(false);
+    }
+    scan_mine = false;
+}
+
 static void poll_cb(lv_timer_t *t) {
     gb_state_t st;
 
@@ -645,6 +707,9 @@ static void poll_cb(lv_timer_t *t) {
 }
 
 static void delete_cb(lv_event_t *e) {
+    scan_end();
+    lv_timer_del(scan_timer);
+    scan_timer = NULL;
     if (if_on) param_i_set(cfg_band_if_shift, if_saved);
     if_on = false;
     asc_release();
@@ -670,7 +735,8 @@ lv_obj_t *georgie_panel_init(lv_obj_t *parent, lv_coord_t height) {
     }
     memset(lvl, 0, sizeof(lvl));
     read_state(&shown);
-    timer = lv_timer_create(poll_cb, 100, NULL);
+    timer      = lv_timer_create(poll_cb, 100, NULL);
+    scan_timer = lv_timer_create(scan_timer_cb, 50, NULL);
     return panel;
 }
 
@@ -695,7 +761,7 @@ static void band_set(int band) {
 
 static void theme_again(void *arg) {
     (void)arg;
-    main_screen_set_theme(THEME_GEORGIE_NAME);
+    dialog_georgie_retheme();      /* the app open or not */
 }
 
 static const char *const color_name[7] = {"Orange", "Yellow", "Ice", "Green", "Blue", "Aqua", "Magenta"};
@@ -786,6 +852,7 @@ void georgie_next_color(void) {
 
     param_i_set(cfg_gb_color, c);
     say(color_name[c]);
+    lv_async_call(theme_again, NULL);       /* the buttons and the rest in the new colour */
 }
 
 void georgie_toggle_asc(void) {
@@ -793,4 +860,42 @@ void georgie_toggle_asc(void) {
 
     param_i_set(cfg_gb_asc, on);
     say(on ? "ASC on" : "ASC off");
+}
+
+/* Scan from the button: start on the channel the radio is on, a second press stops it, a press while paused goes on */
+void georgie_scan_toggle(void) {
+    int64_t      now = mono_ms();
+    scan_state_t st  = scan_state();
+
+    if (scan_mine && st == SCAN_PAUSED) {
+        scan_pause(false, now);
+        scan_tune(scan_tick(now, time(NULL)));
+        say("Scan");
+        return;
+    }
+    if (scan_mine && st != SCAN_STOPPED) {
+        scan_end();
+        say("Scan stopped");
+        return;
+    }
+    if (st != SCAN_STOPPED) {
+        say("Scanner is running elsewhere");
+        return;
+    }
+    if (radio_get_state() != RADIO_RX) {
+        say("Scan: not while transmitting");
+        return;
+    }
+    int band = param_i_get(cfg_gb_band);
+    int n    = cb_channels(band_plan(band));
+    int ch   = band_channel(band, cparam_i_get(cfg_fg_freq));
+
+    if (n <= 0) return;
+    scan_init(n);
+    scan_config(250, 3000, SCAN_AUTO, 10.0f);
+    scan_start(ch > 0 ? ch - 1 : 0, now);
+    scan_mine = true;
+    scan_seq  = meter_seq();
+    scan_tune(scan_tick(now, time(NULL)));
+    say("Scanning");
 }

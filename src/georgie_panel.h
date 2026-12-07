@@ -22,6 +22,7 @@ bool georgie_mfk(int dir);
 void georgie_next_band(void);
 void georgie_next_color(void);
 void georgie_toggle_asc(void);
+void georgie_scan_toggle(void);
 
 /* The main knob turned diff detents at old (screen_main.c): the channel steps of the chosen band, true when it did
  * that (false when the radio is not on the 27 MHz channels: the knob tunes as it does) */

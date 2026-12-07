@@ -13,6 +13,9 @@ extern "C" {
 
 extern dialog_t *dialog_georgie;
 
+/* The theme again in the colour set, the app (if open) put back on it */
+void dialog_georgie_retheme(void);
+
 #ifdef __cplusplus
 }
 #endif

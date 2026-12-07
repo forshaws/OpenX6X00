@@ -9,7 +9,6 @@
 #include "dialog_georgie.h"
 
 #include "buttons.h"
-#include "dialog_scan.h"
 #include "georgie_panel.h"
 #include "gui_events.h"
 #include "keyboard.h"
@@ -21,7 +20,6 @@
 #include <strings.h>
 
 static bool switching;      /* the theme is being put on: the window closes and opens again, nothing to restore */
-static bool keep_theme;     /* leaving for the scanner: the theme stays */
 
 static void switch_async(void *arg) {
     (void)arg;
@@ -31,16 +29,23 @@ static void switch_async(void *arg) {
     main_screen_start_app(ACTION_APP_GEORGIE);      /* now on the theme */
 }
 
+static void retheme_async(void *arg) {
+    (void)arg;
+    bool open = dialog_type_is_run(dialog_georgie);
+
+    switching = true;
+    main_screen_set_theme(THEME_GEORGIE_NAME);
+    switching = false;
+    if (open) main_screen_start_app(ACTION_APP_GEORGIE);
+}
+
+void dialog_georgie_retheme(void) {
+    lv_async_call(retheme_async, NULL);
+}
+
 static void restore_async(void *arg) {
     (void)arg;
     if (theme_georgie) main_screen_set_theme(params.theme_name.x);
-}
-
-static void scan_async(void *arg) {
-    (void)arg;
-    dialog_scan_preset(SCAN_SRC_CB);
-    keep_theme = true;
-    main_screen_start_app(ACTION_APP_SCAN);         /* closes this window first */
 }
 
 static void band_cb(button_data_t *b) {
@@ -60,7 +65,7 @@ static void asc_cb(button_data_t *b) {
 
 static void scan_cb(button_data_t *b) {
     (void)b;
-    lv_async_call(scan_async, NULL);
+    georgie_scan_toggle();
 }
 
 static void exit_cb(button_data_t *b) {
@@ -76,6 +81,13 @@ static button_data_t btn_exit   = {.type = BTN_TEXT, .label = "Exit", .press = e
 
 static buttons_page_t page = {.items = {&btn_band, &btn_color, &btn_asc, &btn_scan, &btn_exit}};
 
+/* Another menu on the buttons (VOL, MFK): the key brings the app's own back first */
+static bool buttons_back(void) {
+    if (buttons_get_cur_page() == &page) return false;
+    buttons_load_page(&page);
+    return true;
+}
+
 static void key_cb(lv_event_t *e) {
     switch (*((uint32_t *)lv_event_get_param(e))) {
         case LV_KEY_UP:
@@ -87,10 +99,10 @@ static void key_cb(lv_event_t *e) {
             georgie_mfk(1);
             break;
         case LV_KEY_ENTER:
-            georgie_mfk(0);
+            if (!buttons_back()) georgie_mfk(0);
             break;
         case LV_KEY_ESC:
-            dialog_destruct();
+            if (!buttons_back()) dialog_destruct();
             break;
         case KEY_VOL_LEFT_EDIT:
         case KEY_VOL_LEFT_SELECT:
@@ -109,7 +121,7 @@ static void click_cb(lv_event_t *e) {
     (void)e;
     lv_indev_t *indev = lv_indev_get_act();
 
-    if (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_ENCODER) georgie_mfk(0);
+    if (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_ENCODER && !buttons_back()) georgie_mfk(0);
 }
 
 static void construct_cb(lv_obj_t *parent);
@@ -136,13 +148,11 @@ static void construct_cb(lv_obj_t *parent) {
     lv_obj_add_event_cb(dialog.obj, click_cb, LV_EVENT_CLICKED, NULL);
     lv_group_focus_obj(dialog.obj);
     lv_group_set_editing(keyboard_group, true);
-    keep_theme = false;
     if (!theme_georgie) lv_async_call(switch_async, NULL);
 }
 
 static void destruct_cb(void) {
     lv_group_remove_obj(dialog.obj);
-    if (!switching && !keep_theme && theme_georgie && strcasecmp(params.theme_name.x, THEME_GEORGIE_NAME) != 0)
+    if (!switching && theme_georgie && strcasecmp(params.theme_name.x, THEME_GEORGIE_NAME) != 0)
         lv_async_call(restore_async, NULL);
-    keep_theme = false;
 }
