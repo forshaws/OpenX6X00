@@ -220,6 +220,9 @@ typedef struct {
 extern theme_shape_t theme_shape;
 extern bool theme_amber;          /* Amber Trey (theme_amber.inc): its display (lcd_panel.c) */
 #define THEME_AMBER_NAME "Amber Trey"
+extern bool theme_georgie;        /* Georgie Boy (theme_georgie.inc): Amber Trey's screen with its own display (georgie_panel.c); theme_amber is on too */
+#define THEME_GEORGIE_NAME "Georgie Boy"
+uint32_t theme_georgie_glass(int color);   /* the backlight colour 0..6 */
 
 uint32_t theme_hex(theme_color_t c);
 #define TC(role) lv_color_hex(theme_hex(TC_##role))

@@ -160,6 +160,7 @@ static int builtin_index(const char *name) {
         if (name && strcasecmp(name, builtin_names[i]) == 0) return i;
     }
     if (name && strcasecmp(name, THEME_AMBER_NAME) == 0) return B_COUNT;   /* theme_amber.inc */
+    if (name && strcasecmp(name, THEME_GEORGIE_NAME) == 0) return B_COUNT + 1;   /* theme_georgie.inc */
     return -1;
 }
 
@@ -178,7 +179,9 @@ static void theme_set(const theme_set_t *s, size_t n) {
 
 /* Outdoor-Negative: Outdoor with every colour and the waterfall through negative() */
 static void use_builtin(int b) {
-    bool theme_amber_use(int b); if (theme_amber_use(b)) return;   /* Amber Trey: theme_amber.inc */
+    bool theme_amber_use(int b); bool theme_georgie_use(int b);
+    if (theme_georgie_use(b)) return;   /* Georgie Boy: theme_georgie.inc (Amber Trey's, recoloured) */
+    if (theme_amber_use(b)) return;   /* Amber Trey: theme_amber.inc */
     int src = b == B_OUTDOOR_NEG ? B_OUTDOOR : b >= B_VISION ? B_RFGURU : b;
 
     memcpy(colors, builtin_colors[src], sizeof(colors));
@@ -580,6 +583,7 @@ int theme_list(char names[][32], int max) {
         if (i != B_LEGACY) snprintf(names[n++], 32, "%s", builtin_names[i]);
     }
     if (n < max) snprintf(names[n++], 32, "%s", THEME_AMBER_NAME);   /* theme_amber.inc */
+    if (n < max) snprintf(names[n++], 32, "%s", THEME_GEORGIE_NAME);   /* theme_georgie.inc */
     d = opendir(THEMES_DIR);
     while (d && (e = readdir(d)) && n < max) {
         size_t len = strlen(e->d_name);
@@ -618,3 +622,4 @@ lv_obj_t *theme_icon_img(lv_obj_t *parent, const char *name, int size, lv_color_
 }
 
 #include "theme_amber.inc"
+#include "theme_georgie.inc"

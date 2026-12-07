@@ -73,6 +73,7 @@ bool scan_locked(int i);
 
 scan_state_t scan_state(void);
 int          scan_current(void);            /* tuned now, -1 none */
+int          scan_count(void);              /* how many in the list (scan_init) */
 float        scan_threshold(int i);         /* what counts as busy on i now, NAN unknown */
 float        scan_quiet(int i);             /* its quiet level learnt, NAN unknown */
 int          scan_passes(void);             /* rounds of the list done */

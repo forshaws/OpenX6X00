@@ -47,6 +47,7 @@ target_sources(${PROJECT_NAME} PUBLIC
     theme.c
     freq_strip.c main_call.c boot_cw.c
     lcd_panel.c
+    georgie_panel.c
     panel_stripes.c
     freq_scale.c
     spot_marks.c

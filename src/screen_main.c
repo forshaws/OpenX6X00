@@ -88,6 +88,7 @@
 #include "freq_strip.h"
 #include "main_call.h"
 #include "lcd_panel.h"
+#include "georgie_panel.h"
 #include "freq_scale.h"
 #include "spot_marks.h"
 #include "band_plan.h"
@@ -1703,6 +1704,7 @@ static void freq_shift(int16_t diff, uint16_t dt) {
     int     hold = cw_mode() ? 0 : param_i_get(cfg_spot_snap_hold);
 
     if (dialog_cb_knob(old, diff)) return;     /* the CB app open with Knob on channels: a channel a detent */
+    if (theme_georgie && georgie_knob(old, diff)) return;   /* Georgie Boy: a channel of the chosen band a detent */
     bool    slow = hold > 0 && (dt == 0 || dt * param_i_get(cfg_spot_snap_slow) >= 33);
 
     if (slow && snap_hold > 0 && old == snap_hz) {
@@ -1861,6 +1863,7 @@ void main_screen_vol_press(void) {
 
 /* MFK as on the main screen: dir -1 / +1 turns it, 0 is the press */
 void main_screen_mfk(int dir) {
+    if (theme_georgie && georgie_mfk(dir)) return;     /* Georgie Boy: the press goes round band, colour, clarifier, ASC */
     if (dir) {
         if (mfk_state == MFK_STATE_EDIT)
             mfk_update(dir);
@@ -2320,7 +2323,10 @@ static lv_coord_t spectrum_layout(void) {
     lv_coord_t y = 0;
 
     if (theme_amber) {   /* Amber Trey: a strip in the display, always (lcd_panel.c) */
-        lv_obj_remove_local_style_prop(spectrum, LV_STYLE_OPA, 0);
+        if (theme_georgie)
+            lv_obj_set_style_opa(spectrum, LV_OPA_TRANSP, 0);   /* Georgie Boy: no spectrum, the key target stays */
+        else
+            lv_obj_remove_local_style_prop(spectrum, LV_STYLE_OPA, 0);
         spectrum_height = LCD_PLUS_STRIP_H;
         lv_obj_set_y(spectrum, LCD_PLUS_STRIP_Y);
         lv_obj_set_height(spectrum, spectrum_height);
@@ -2628,7 +2634,9 @@ static void build(void) {
     meter = meter_init(obj);    /* deck: on the frequency panel */
     /* Amber Trey: the display over everything above the buttons, the spectrum strip and its edge
      * frequencies over it */
-    if (theme_amber) {
+    if (theme_georgie) {
+        georgie_panel_init(obj, 480 - BUTTONS_H);   /* Georgie Boy: its display, no spectrum (georgie_panel.c) */
+    } else if (theme_amber) {
         lcd_panel_init(obj, 480 - BUTTONS_H);
         lv_obj_set_style_border_width(spectrum, 1, 0);
         lv_obj_set_style_border_color(spectrum, TC(text), 0);
