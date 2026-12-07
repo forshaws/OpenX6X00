@@ -105,6 +105,11 @@ static lv_color_t ghost(void) {
     return lv_color_mix(ink(), lv_color_hex(theme_georgie_glass(shown.color)), 30);
 }
 
+/* The unlit segments of the fourteen-segment cells: fainter than the others, or the line reads as a tangle */
+static lv_color_t faint(void) {
+    return lv_color_mix(ink(), lv_color_hex(theme_georgie_glass(shown.color)), 12);
+}
+
 static lv_color_t tone(bool lit) {
     return lit ? ink() : ghost();
 }
@@ -298,8 +303,8 @@ static void text14(float x, float y, const char *str, float s, int w) {
 
         for (int k = 0; k < GS_COUNT; k++)
             seg(px + seg_pts[k][0] * s, y + seg_pts[k][1] * s, px + seg_pts[k][2] * s, y + seg_pts[k][3] * s, w,
-                tone(m & BIT14(k)));
-        rectu(px + 10.2f * s, y + 16.2f * s, px + 10.2f * s + 2 * s, y + 16.2f * s + 2 * s, ghost());
+                (m & BIT14(k)) ? ink() : faint());
+        rectu(px + 10.2f * s, y + 16.2f * s, px + 10.2f * s + 2 * s, y + 16.2f * s + 2 * s, faint());
         prev = px;
         px += 12 * s;
     }
@@ -661,7 +666,6 @@ lv_obj_t *georgie_panel_init(lv_obj_t *parent, lv_coord_t height) {
         if_saved = 0;
     }
     memset(lvl, 0, sizeof(lvl));
-    gb_mfk = GM_NORMAL;
     read_state(&shown);
     timer = lv_timer_create(poll_cb, 100, NULL);
     return panel;
