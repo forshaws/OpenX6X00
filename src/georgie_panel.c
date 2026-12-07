@@ -43,8 +43,8 @@
 
 /* ---- the geometry ---- */
 #define UNITS_W   760.0f
-#define UNITS_H   252.0f
-#define LCD_H     296            /* px: the display's height on the screen, the rest below it */
+#define UNITS_H   262.0f
+#define LCD_H     340            /* px: the display's height on the screen, the scope and the info line below it */
 #define METER_N   28             /* segments in a bar */
 #define SCOPE_MAX 120            /* bars of the scope at most (more channels share them) */
 
@@ -438,107 +438,101 @@ static void read_state(gb_state_t *st) {
     scope_read(st);
 }
 
-/* ---- the display: pixels of the screen, 800 wide, the panel as high as the buttons leave it ---- */
+/* ---- the display: the mock-up's units (760 x 252), stretched to 800 x LCD_H ---- */
 static void draw_lcd(const gb_state_t *st) {
     bool tx = st->flags & GF_TX;
     int  m = st->mode;
     char s[48];
 
     /* the top row */
-    text(20, 54, "TX", tx, 46, 0);
+    text(40, 66, "TX", tx, 42, 0);
     {
         lv_color_t c = tone(true);    /* the note, always on the glass */
 
-        rectu(112, 40, 124, 50, c);
-        seg(123.5f, 46, 123.5f, 18, 3, c);
-        seg(123.5f, 18, 133, 28, 3, c);
+        rectu(156, 56, 166, 64, c);
+        seg(165.5f, 60, 165.5f, 40, 3, c);
+        seg(165.5f, 40, 172, 48, 3, c);
     }
-    text(150, 52, "BP", st->ind & 1 << GI_DNF, 22, 0);
-    text(200, 52, "IF-10", st->flags & GF_IFSHIFT, 20, 0);
+    text(200, 54, "BP", st->ind & 1 << GI_DNF, 19, 0);
+    text(240, 54, "IF-10", st->flags & GF_IFSHIFT, 17, 0);
     {
         bool       asc = st->flags & GF_ASC;
         lv_color_t c   = tone(asc);
 
-        ringu(290, 24, 366, 60, 18, c);
-        text(328, 52, "ASC", asc, 22, 1);
+        ringu(294, 36, 346, 68, 15, c);
+        text(320, 60, "ASC", asc, 19, 1);
     }
     if (st->mfk != GM_NORMAL) {
         static const char *const tag[GM_STATES] = {"", "BAND", "COLOUR", "CLAR", "ASC"};
 
-        text(380, 52, tag[st->mfk], true, 22, 0);
+        text(364, 30, tag[st->mfk], true, 17, 0);
     }
+    text(362, 62, "AM", m == radio_mode_am || m == radio_mode_sam, 23, 0);
+    text(404, 62, "FM", mode_fm(m), 23, 0);
+    text(444, 62, "USB", m == radio_mode_usb, 23, 0);
+    text(504, 62, "LSB", m == radio_mode_lsb, 23, 0);
+    text(364, 86, "ANL NB", st->ind & 1 << GI_NB, 19, 0);
+    text(366, 108, "HI-CUT", st->ind & 1 << GI_NR, 19, 0);
+    text(398, 130, "NG", st->ind & 1 << GI_VOX, 19, 0);
 
-    /* the mode and the indicators */
-    text(20, 96, "AM", m == radio_mode_am || m == radio_mode_sam, 30, 0);
-    text(90, 96, "FM", mode_fm(m), 30, 0);
-    text(160, 96, "USB", m == radio_mode_usb, 30, 0);
-    text(240, 96, "LSB", m == radio_mode_lsb, 30, 0);
-    text(20, 126, "ANL NB", st->ind & 1 << GI_NB, 22, 0);
-    text(120, 126, "HI-CUT", st->ind & 1 << GI_NR, 22, 0);
-    text(226, 126, "NG", st->ind & 1 << GI_VOX, 22, 0);
-
-    /* the bars, 28 segments: S, RF power, and the ALC where the CB set has its microphone gain */
+    /* the bars: 28 segments flat, S, RF power, and the ALC where the CB set has its microphone gain */
     {
         const struct { const char *nm; int top, h, ly, lit; } row[3] = {
-            {"SRF1", 164, 32, 158, st->sbars}, {"RF PWR", 230, 24, 224, st->pbars}, {"MIC GAIN", 288, 24, 282, st->mbars}};
+            {"SRF1", 92, 26, 84, st->sbars}, {"RF PWR", 140, 18, 134, st->pbars}, {"MIC GAIN", 178, 18, 172, st->mbars}};
 
         for (int k = 0; k < 3; k++) {
             for (int i = 0; i < METER_N; i++) {
-                float x = 20 + i * 15.0f;
+                float x = 32 + i * 10.4f;
 
-                rectu(x, row[k].top, x + 11, row[k].top + row[k].h, tone(i < row[k].lit));
+                rectu(x - 3.2f, row[k].top, x + 3.2f, row[k].top + row[k].h, tone(i < row[k].lit));
             }
-            text(20, row[k].ly, row[k].nm, true, 20, 0);
-            if (k > 0) text(440, row[k].ly, "MAX", true, 20, 2);
+            text(30, row[k].ly, row[k].nm, true, 15, 0);
+            if (k > 0) text(334, row[k].ly, "MAX", true, 15, 2);
         }
         static const struct { int bar; const char *s; } sc[] = {{5, "3"}, {10, "5"}, {15, "7"}, {20, "9"}};
 
-        for (int i = 0; i < 4; i++) text(20 + sc[i].bar * 15.0f + 5, 158, sc[i].s, true, 20, 1);
-        text(440, 158, "+30dB", true, 20, 2);
+        for (int i = 0; i < 4; i++) text(32 + sc[i].bar * 10.4f, 84, sc[i].s, true, 15, 1);
+        text(334, 84, "+30dB", true, 15, 2);
     }
 
     /* the channel: two slanted digits, a dash for none */
     if (st->ch > 0) {
-        digit7(458, 20, st->ch / 10, 2.6f);
-        digit7(582, 20, st->ch % 10, 2.6f);
+        digit7(486, 70, st->ch / 10, 1.5f);
+        digit7(556, 70, st->ch % 10, 1.5f);
     } else {
-        digit7(458, 20, -2, 2.6f);
-        digit7(582, 20, -2, 2.6f);
+        digit7(486, 70, -2, 1.5f);
+        digit7(556, 70, -2, 1.5f);
     }
-    text14(714, 34, region_label(), 2.6f, 4);
-    text(714, 148, "BAND", true, 20, 0);
+    text14(640, 84, region_label(), 2.3f, 3);
+    text(640, 142, "BAND", true, 14, 0);
     s[0] = band_letter[LV_CLAMP(0, st->band, BANDS - 1)];
     s[1] = 0;
-    text14(714, 156, s, 2.6f, 4);
+    text14(640, 148, s, 2.3f, 3);
 
-    /* the frequency to 100 Hz under the bars (the scope's place while it scans), and at the right the supply, and the
-     * clarifier when it is on */
+    /* the frequency to 100 Hz, and the supply, or the clarifier while it is on */
     int32_t f = st->fa;
 
-    if (st->scope_n <= 0) {
-        snprintf(s, sizeof(s), "%d.%04dMHz", (int)(f / 1000000), (int)(f / 100 % 10000));
-        text14(20, 328, s, 3.0f, 4);
-    }
-    snprintf(s, sizeof(s), "DC %d.%dV", st->volts10 / 10, st->volts10 % 10);
-    text14(462, 236, s, 2.6f, 3);
-    if (st->mfk == GM_CLAR || st->clar) {
+    snprintf(s, sizeof(s), "%d.%04dMHz", (int)(f / 1000000), (int)(f / 100 % 10000));
+    text14(30, 204, s, 2.0f, 3);
+    if (st->mfk == GM_CLAR || st->clar)
         snprintf(s, sizeof(s), "CL%c%d.%d", st->clar < 0 ? '-' : '+', abs(st->clar) / 1000, abs(st->clar) / 100 % 10);
-        text14(462, 292, s, 2.6f, 3);
-    }
+    else
+        snprintf(s, sizeof(s), "DC %d.%dV", st->volts10 / 10, st->volts10 % 10);
+    text14(486, 196, s, 1.9f, 3);
 
-    /* the bottom row of the flags */
-    text(20, 410, "LOCK", st->flags & GF_LOCK, 22, 0);
-    text(100, 410, "BT", false, 22, 0);
-    text(150, 410, "PA", st->ind & 1 << GI_ATU, 22, 0);
-    text(200, 410, "SCAN", st->flags & GF_SCAN, 22, 0);
-    text(280, 410, "DW", st->flags & GF_SPLIT, 22, 0);
-    text(340, 410, st->flags & GF_VFOB ? "VFO B" : "VFO A", true, 22, 0);
+    /* the bottom row */
+    text(30, 258, "LOCK", st->flags & GF_LOCK, 17, 0);
+    text(92, 258, "BT", false, 17, 0);
+    text(130, 258, "PA", st->ind & 1 << GI_ATU, 17, 0);
+    text(170, 258, "SCAN", st->flags & GF_SCAN, 17, 0);
+    text(226, 258, "DW", st->flags & GF_SPLIT, 17, 0);
+    text(266, 258, st->flags & GF_VFOB ? "VFO B" : "VFO A", true, 17, 0);
 }
 
 /* The scope: a bar for each channel scanned, the level heard there, fading, the one being looked at marked */
 static void draw_scope(const gb_state_t *st) {
     if (st->scope_n <= 0) return;
-    const int x1 = 20, x2 = 780, y1 = 328, y2 = 398;
+    const int x1 = 20, x2 = 780, y1 = LCD_H + 12, y2 = 416;
     float     w  = (float)(x2 - x1) / st->scope_n;
 
     lv_draw_rect_dsc_t dsc;
@@ -560,14 +554,17 @@ static void draw_scope(const gb_state_t *st) {
     }
 }
 
+/* Power, callsign and time: large under the glass, small under the scope while it scans */
 static void draw_info(const gb_state_t *st) {
     char s[24];
+    bool sc = st->scope_n > 0;
+    int  y  = sc ? 440 : 412, size = sc ? 24 : 40;
 
     snprintf(s, sizeof(s), "%d.%dW", st->pwr10 / 10, st->pwr10 % 10);
-    text(20, 438, s, true, 26, 0);
+    text(24, y, s, true, size, 0);
     snprintf(s, sizeof(s), "%02d:%02dZ", st->minute / 60, st->minute % 60);
-    text(780, 438, s, true, 26, 2);
-    if (st->call[0]) text(400, 438, st->call, true, 26, 1);
+    text(776, y, s, true, size, 2);
+    if (st->call[0]) text(400, y, st->call, true, size, 1);
 }
 
 static void draw_cb(lv_event_t *e) {
@@ -577,8 +574,10 @@ static void draw_cb(lv_event_t *e) {
     lv_obj_get_coords(panel, &a);
     ox = a.x1;
     oy = a.y1;
-    sx = sy = 1;
+    sx = 800.0f / UNITS_W;
+    sy = (float)LCD_H / UNITS_H;
     draw_lcd(&shown);
+    sx = sy = 1;
     draw_scope(&shown);
     draw_info(&shown);
 }
