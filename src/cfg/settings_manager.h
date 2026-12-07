@@ -735,6 +735,14 @@ class SettingsManager {
     // as up to v0.3.13) or as one decimal number, 14.074000 (1): freq_strip_dot() (freq_strip.c)
     Parameter<int32_t> p_freq_one_dot{"freq_one_dot", 0, 0, 1,
         StorageType::GLOBAL, pending_writes_, &global_params_};
+    // Georgie Boy (georgie_panel.c): the backlight colour (0 orange .. 6 magenta), the band letter A..F (0..5, 2 = C),
+    // and the automatic squelch (ASC) on or off
+    Parameter<int32_t> p_gb_color{"gb_color", 0, 0, 6,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    Parameter<int32_t> p_gb_band{"gb_band", 2, 0, 5,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    Parameter<int32_t> p_gb_asc{"gb_asc", 0, 0, 1,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
     // CW tune and WPM (Settings > Display > MAIN SCREEN, live, #308): in CW the CW Tuner's bars and the decoder's
     // speed on the spectrum (0, as up to v0.3.13) or in the frequency strip, between the band and the frequency (1,
     // freq_strip.c), back on the spectrum while the strip has no room for them

@@ -223,6 +223,10 @@ scan_state_t scan_state(void) {
     return s.state;
 }
 
+int scan_count(void) {
+    return s.n;
+}
+
 int scan_current(void) {
     return s.cur;
 }
