@@ -110,7 +110,7 @@ static lv_color_t ghost(void) {
 
 /* The unlit segments of the fourteen-segment cells: fainter than the others, or the line reads as a tangle */
 static lv_color_t faint(void) {
-    return lv_color_mix(ink(), lv_color_hex(theme_georgie_glass(shown.color)), 12);
+    return lv_color_mix(ink(), lv_color_hex(theme_georgie_glass(shown.color)), 8);
 }
 
 static lv_color_t tone(bool lit) {
@@ -254,7 +254,7 @@ static const float seg_pts[GS_COUNT][4] = {
 #define BIT14(n) (1u << (n))
 static uint16_t glyph14(char c) {
     switch (c) {
-        case '0': return BIT14(GS_A) | BIT14(GS_B) | BIT14(GS_C) | BIT14(GS_D) | BIT14(GS_E) | BIT14(GS_F) | BIT14(GS_J) | BIT14(GS_K);
+        case '0': return BIT14(GS_A) | BIT14(GS_B) | BIT14(GS_C) | BIT14(GS_D) | BIT14(GS_E) | BIT14(GS_F);
         case '1': return BIT14(GS_B) | BIT14(GS_C);
         case '2': return BIT14(GS_A) | BIT14(GS_B) | BIT14(GS_G1) | BIT14(GS_G2) | BIT14(GS_E) | BIT14(GS_D);
         case '3': return BIT14(GS_A) | BIT14(GS_B) | BIT14(GS_C) | BIT14(GS_D) | BIT14(GS_G2);
@@ -511,16 +511,20 @@ static void draw_lcd(const gb_state_t *st) {
     s[1] = 0;
     text14(714, 156, s, 2.6f, 4);
 
-    /* the frequency to 100 Hz, and under it the supply, or the clarifier while it is on */
+    /* the frequency to 100 Hz under the bars (the scope's place while it scans), and at the right the supply, and the
+     * clarifier when it is on */
     int32_t f = st->fa;
 
-    snprintf(s, sizeof(s), "%d.%04dMHz", (int)(f / 1000000), (int)(f / 100 % 10000));
-    text14(462, 232, s, 2.2f, 3);
-    if (st->mfk == GM_CLAR || st->clar)
-        snprintf(s, sizeof(s), "CLAR %c%d.%d", st->clar < 0 ? '-' : '+', abs(st->clar) / 1000, abs(st->clar) / 100 % 10);
-    else
-        snprintf(s, sizeof(s), "DC %d.%dV", st->volts10 / 10, st->volts10 % 10);
-    text14(462, 280, s, 2.2f, 3);
+    if (st->scope_n <= 0) {
+        snprintf(s, sizeof(s), "%d.%04dMHz", (int)(f / 1000000), (int)(f / 100 % 10000));
+        text14(20, 328, s, 3.0f, 4);
+    }
+    snprintf(s, sizeof(s), "DC %d.%dV", st->volts10 / 10, st->volts10 % 10);
+    text14(462, 236, s, 2.6f, 3);
+    if (st->mfk == GM_CLAR || st->clar) {
+        snprintf(s, sizeof(s), "CL%c%d.%d", st->clar < 0 ? '-' : '+', abs(st->clar) / 1000, abs(st->clar) / 100 % 10);
+        text14(462, 292, s, 2.6f, 3);
+    }
 
     /* the bottom row of the flags */
     text(20, 410, "LOCK", st->flags & GF_LOCK, 22, 0);
