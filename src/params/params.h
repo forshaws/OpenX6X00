@@ -95,6 +95,7 @@ typedef enum {
     ACTION_APP_SVX = 206,   /* SVXConnect (dialog_svx.c) */
     ACTION_APP_DMR = 207,   /* DMR (dialog_dmr.c); the CX8ANM edition's is 206, SVXConnect's here */
     ACTION_APP_YSF = 208,   /* YSF (dialog_ysf.c), from the Modes grid */
+    ACTION_APP_GEORGIE = 209, /* Georgie Boy: the CB radio's LCD on the main screen (dialog_georgie.c) */
 } press_action_t;
 
 typedef enum {

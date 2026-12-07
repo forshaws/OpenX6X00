@@ -19,6 +19,9 @@ lv_obj_t *georgie_panel_init(lv_obj_t *parent, lv_coord_t height);
  * normal > band (A to F) > LCD colour > clarifier (SSB) > ASC > normal; a turn changes what the press chose. True when
  * taken here, false for a turn with nothing chosen (the MFK's own control) */
 bool georgie_mfk(int dir);
+void georgie_next_band(void);
+void georgie_next_color(void);
+void georgie_toggle_asc(void);
 
 /* The main knob turned diff detents at old (screen_main.c): the channel steps of the chosen band, true when it did
  * that (false when the radio is not on the 27 MHz channels: the knob tunes as it does) */

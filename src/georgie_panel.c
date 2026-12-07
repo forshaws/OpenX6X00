@@ -767,3 +767,27 @@ bool georgie_knob(int32_t old, int16_t diff) {
         cparam_i_set(cfg_cur_mode, dialog_cb_radio_mode(cb_channel_mode(plan, ch, want)));
     return true;
 }
+
+/* The same steps from the buttons of the Georgie Boy app (dialog_georgie.c) */
+void georgie_next_band(void) {
+    char s[16];
+    int  b = (param_i_get(cfg_gb_band) + 1) % 6;
+
+    band_set(b);
+    snprintf(s, sizeof(s), "Band %c", "ABCDEF"[b]);
+    say(s);
+}
+
+void georgie_next_color(void) {
+    int c = (param_i_get(cfg_gb_color) + 1) % 7;
+
+    param_i_set(cfg_gb_color, c);
+    say(color_name[c]);
+}
+
+void georgie_toggle_asc(void) {
+    int on = !param_i_get(cfg_gb_asc);
+
+    param_i_set(cfg_gb_asc, on);
+    say(on ? "ASC on" : "ASC off");
+}
