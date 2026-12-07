@@ -315,26 +315,29 @@ static int home_plan(void) {
     return dialog_cb_plan();
 }
 
+/* The export letters as the sets have them: D the standard 40 (26.965 to 27.405 MHz), each letter 450 kHz from the next,
+ * A 25.615, B 26.065, C 26.515, E 27.415, F 27.865 MHz at the first channel. The seventh is the national plan (the
+ * home plan of the CB app: UK 27/81, CEPT, ...), shown as N */
+#define BANDS 7
+#define BAND_NATIONAL 6
+static const char band_letter[BANDS + 1] = "ABCDEFN";
+
 static int band_plan(int band) {
-    switch (band) {
-        case 0:  return CB_PLAN_A;
-        case 1:  return CB_PLAN_B;
-        case 3:  return CB_PLAN_D;
-        case 4:  return CB_PLAN_E;
-        default: return home_plan();     /* C, and F that is C 1350 kHz up (no grid of its own in cb.c) */
-    }
+    return band == BAND_NATIONAL ? home_plan() : CB_PLAN_CEPT;
 }
 
-#define BAND_F_OFFSET 1350000     /* band F over band C */
+static int32_t band_shift(int band) {
+    return band == BAND_NATIONAL ? 0 : (band - 3) * 450000;
+}
 
 static int32_t band_base(int band, int ch) {
     int32_t f = cb_freq(band_plan(band), ch);
 
-    return f && band == 5 ? f + BAND_F_OFFSET : f;
+    return f ? f + band_shift(band) : 0;
 }
 
 static int band_channel(int band, int32_t hz) {
-    return cb_channel_at(band_plan(band), band == 5 ? hz - BAND_F_OFFSET : hz);
+    return cb_channel_at(band_plan(band), hz - band_shift(band));
 }
 
 static const char *region_label(void) {
@@ -496,7 +499,7 @@ static void draw_lcd(const gb_state_t *st) {
     }
     text14(634, 84, region_label(), 2, 3);
     text(636, 132, "BAND", true, 10, 0);
-    s[0] = "ABCDEF"[LV_CLAMP(0, st->band, 5)];
+    s[0] = band_letter[LV_CLAMP(0, st->band, BANDS - 1)];
     s[1] = 0;
     text14(634, 138, s, 2, 3);
 
@@ -706,17 +709,17 @@ bool georgie_mfk(int dir) {
         if (gb_mfk == GM_COLOR) lv_async_call(theme_again, NULL);   /* the buttons and apps in the new colour */
         if (next == GM_CLAR && !mode_ssb(cparam_i_get(cfg_cur_mode))) next = GM_ASC;   /* the clarifier is for SSB */
         gb_mfk = next;
-        static const char *const msg[GM_STATES] = {"MFK: normal", "Band: turn for A to F", "Colour: turn",
+        static const char *const msg[GM_STATES] = {"MFK: normal", "Band: turn for A to F, N", "Colour: turn",
                                                     "Clarifier: turn", "ASC: turn"};
         say(msg[gb_mfk]);
         return true;
     }
     switch (gb_mfk) {
         case GM_BAND: {
-            int b = (param_i_get(cfg_gb_band) + (dir > 0 ? 1 : 5)) % 6;
+            int b = (param_i_get(cfg_gb_band) + (dir > 0 ? 1 : BANDS - 1)) % BANDS;
 
             band_set(b);
-            snprintf(s, sizeof(s), "Band %c", "ABCDEF"[b]);
+            snprintf(s, sizeof(s), "Band %c", band_letter[b]);
             say(s);
             return true;
         }
@@ -746,7 +749,7 @@ bool georgie_mfk(int dir) {
 
 bool georgie_knob(int32_t old, int16_t diff) {
     int     band = param_i_get(cfg_gb_band), plan = band_plan(band);
-    int32_t base = band == 5 ? old - BAND_F_OFFSET : old;
+    int32_t base = old - band_shift(band);
 
     if (!diff || !cb_in_plan(plan, base)) return false;
     if (radio_get_state() != RADIO_RX) return true;    /* on the air: this channel, till it ends */
@@ -755,7 +758,7 @@ bool georgie_knob(int32_t old, int16_t diff) {
     int     ch = cb_channel_at(plan, f);
 
     if (f == base || ch < 1) return true;
-    if (band == 5) f += BAND_F_OFFSET;
+    f += band_shift(band);
     cparam_i_set(cfg_fg_freq, f);
 
     /* the mode kept where the channel has it, else the one it has */
@@ -771,10 +774,10 @@ bool georgie_knob(int32_t old, int16_t diff) {
 /* The same steps from the buttons of the Georgie Boy app (dialog_georgie.c) */
 void georgie_next_band(void) {
     char s[16];
-    int  b = (param_i_get(cfg_gb_band) + 1) % 6;
+    int  b = (param_i_get(cfg_gb_band) + 1) % BANDS;
 
     band_set(b);
-    snprintf(s, sizeof(s), "Band %c", "ABCDEF"[b]);
+    snprintf(s, sizeof(s), "Band %c", band_letter[b]);
     say(s);
 }
 

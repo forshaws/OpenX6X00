@@ -739,7 +739,7 @@ class SettingsManager {
     // and the automatic squelch (ASC) on or off
     Parameter<int32_t> p_gb_color{"gb_color", 0, 0, 6,
         StorageType::GLOBAL, pending_writes_, &global_params_};
-    Parameter<int32_t> p_gb_band{"gb_band", 2, 0, 5,
+    Parameter<int32_t> p_gb_band{"gb_band", 6, 0, 6,
         StorageType::GLOBAL, pending_writes_, &global_params_};
     Parameter<int32_t> p_gb_asc{"gb_asc", 0, 0, 1,
         StorageType::GLOBAL, pending_writes_, &global_params_};
