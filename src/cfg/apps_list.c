@@ -38,6 +38,7 @@ static const struct {
     [APPID_FLIGHTS]     = {"flights", "Flights"},
     [APPID_AERO]        = {"aero", "HF Air Band"},
     [APPID_CB]          = {"cb", "CB"},
+    [APPID_GEORGIE]     = {"georgie", "Georgie Boy"},
     [APPID_METEO]       = {"weather", "Weather"},
     [APPID_SETTINGS]    = {"settings", "Settings"},
 };

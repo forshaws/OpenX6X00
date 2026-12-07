@@ -402,6 +402,7 @@ static button_data_t btn_dmr = app_btn("DMR", ACTION_APP_DMR);
 static button_data_t btn_flights = app_btn("Flights", ACTION_APP_FLIGHTS);
 static button_data_t btn_aero = app_btn("HF Air\nBand", ACTION_APP_AERO);
 static button_data_t btn_cb = app_btn("CB", ACTION_APP_CB);
+static button_data_t btn_georgie = app_btn("Georgie\nBoy", ACTION_APP_GEORGIE);
 static button_data_t btn_meteo = app_btn("Weather", ACTION_APP_METEO);
 static button_data_t btn_mail = app_btn("Mail", ACTION_APP_MAIL);
 static button_data_t btn_gps = {.type = BTN_TEXT, .label = "GPS /\nClock", .press = app_press,
@@ -488,6 +489,7 @@ static const struct {
     {&btn_zello, APPID_ZELLO},       {&btn_svx, APPID_SVX},               {&btn_flights, APPID_FLIGHTS},
     {&btn_aero, APPID_AERO},         {&btn_cb, APPID_CB},                 {&btn_meteo, APPID_METEO},
     {&btn_mail, APPID_MAIL},         {&btn_dmr, APPID_DMR},
+    {&btn_georgie, APPID_GEORGIE},
 };
 
 #define APP_BTNS  ARRAY_SIZE(app_btns)
