@@ -15,6 +15,7 @@ bool theme_georgie;
 static const uint32_t gb_glass[7] = {0xf5a03a, 0xf3ee4a, 0xa8e8f2, 0x8ee85a, 0x4f86e0, 0x4fd8d8, 0xe060e0};
 
 int georgie_color(void);   /* georgie_panel.c: the saved colour, 0 before the settings are there */
+bool georgie_neg(void);    /* georgie_panel.c: the negative screen, the colour on black */
 
 uint32_t theme_georgie_glass(int color) {
     return gb_glass[color < 0 || color > 6 ? 0 : color];
@@ -22,9 +23,11 @@ uint32_t theme_georgie_glass(int color) {
 
 /* A colour of Amber Trey's table put on the new glass: where it lies between Amber Trey's glass and ink
  * (t, negative for the lighter ones) the same place between the new glass and the ink. */
-static uint32_t gb_remap(uint32_t c, uint32_t glass) {
+static uint32_t gb_remap(uint32_t c, uint32_t glass, bool neg) {
     static const int ga[3] = {0xe8, 0xb0, 0x4c}, ia[3] = {0x1e, 0x16, 0x08};
-    const int        gn[3] = {glass >> 16 & 0xff, glass >> 8 & 0xff, glass & 0xff}, in[3] = {0x1a, 0x12, 0x06};
+    /* the negative screen: the glass is black and the ink is the colour, the same places between them */
+    const int        gn[3] = {neg ? 0 : glass >> 16 & 0xff, neg ? 0 : glass >> 8 & 0xff, neg ? 0 : glass & 0xff},
+                     in[3] = {neg ? glass >> 16 & 0xff : 0x1a, neg ? glass >> 8 & 0xff : 0x12, neg ? glass & 0xff : 0x06};
     int              num = 0, den = 0, ch[3] = {c >> 16 & 0xff, c >> 8 & 0xff, c & 0xff};
 
     for (int k = 0; k < 3; k++) {
@@ -52,9 +55,9 @@ bool theme_georgie_use(int b) {
     theme_amber_use(B_COUNT);   /* Amber Trey's table and shape (turns theme_amber on) */
     for (int i = 0; i < TC_COUNT; i++) {
         if (i == TC_saver || i == TC_saver_head || i == TC_saver_bg) continue;   /* the rain stays as it is */
-        colors[i] = gb_remap(colors[i], glass);
+        colors[i] = gb_remap(colors[i], glass, georgie_neg());
     }
-    for (int i = 0; i < theme_shape.waterfall_n; i++) theme_shape.waterfall[i] = gb_remap(theme_shape.waterfall[i], glass);
+    for (int i = 0; i < theme_shape.waterfall_n; i++) theme_shape.waterfall[i] = gb_remap(theme_shape.waterfall[i], glass, georgie_neg());
     snprintf(theme_shape.name, sizeof(theme_shape.name), "%s", THEME_GEORGIE_NAME);
     return true;
 }

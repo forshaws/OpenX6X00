@@ -1739,10 +1739,11 @@ int georgie_pwr_level(void) {
 void georgie_neg_toggle(void) {
     param_i_set(cfg_gb_neg, !param_i_get(cfg_gb_neg));
     say(param_i_get(cfg_gb_neg) ? "Negative screen" : "Positive screen");
+    lv_async_call(theme_again, NULL);   /* the buttons and apps in the new colours */
 }
 
 bool georgie_neg(void) {
-    return param_i_get(cfg_gb_neg) != 0;
+    return cfg_gb_neg && param_i_get(cfg_gb_neg) != 0;
 }
 
 void georgie_dw_toggle(void) {
