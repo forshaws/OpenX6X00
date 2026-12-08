@@ -1031,6 +1031,17 @@ static void watch_home_set(void) {
     watch_tune(whome);
 }
 
+/* The squelch open on the home channel: the signal over the squelch's level (the ASC's own state while it rules), or well over the
+ * channel's usual noise. Open, the scope looks no further until the channel has been quiet for the hang */
+static bool home_open(float db, bool floor_hit) {
+    if (floor_hit) return true;
+    if (mon_on) return false;
+    if (param_i_get(cfg_gb_asc)) return asc_open;
+    int sq = param_i_get(cfg_squelch);
+
+    return sq > 0 && db >= ASC_DB_LO + (ASC_DB_HI - ASC_DB_LO) * sq / BOARD_SQL_MAX;
+}
+
 static void watch_timer_cb(lv_timer_t *t) {
     int64_t now = mono_ms();
     bool    dw  = param_i_get(cfg_gb_dw) != 0, sc = param_i_get(cfg_gb_scope) != 0;
@@ -1121,7 +1132,7 @@ static void watch_timer_cb(lv_timer_t *t) {
         if (!fresh) return;
         lvl[whome] = v;
         whome_db   = db;
-        bool active = wfloor_ok[whome] && db > wfloor[whome] + 9.0f;
+        bool active = home_open(db, wfloor_ok[whome] && db > wfloor[whome] + 9.0f);
 
         if (!wfloor_ok[whome]) {
             wfloor[whome]    = db;
@@ -1161,7 +1172,7 @@ static void watch_timer_cb(lv_timer_t *t) {
     }
     case WP_HOLD:
         if (fresh) {
-            if (wfloor_ok[whome] && db > wfloor[whome] + 6.0f) wquiet_at = now;
+            if (home_open(db, wfloor_ok[whome] && db > wfloor[whome] + 6.0f)) wquiet_at = now;
             lvl[whome] = v;
         }
         if (now - wquiet_at >= param_i_get(cfg_gb_hang) * 1000) {
