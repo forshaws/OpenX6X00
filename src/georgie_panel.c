@@ -414,6 +414,8 @@ static void say(const char *what);
 static int watch_mode(void);
 static int watch_cur(void);
 static int watch_n(void);
+static bool watch_visiting(int32_t *home_f, int *home_ch, float *home_db);
+static bool lock_get(int band, int i);
 
 static void scope_read(gb_state_t *st) {
     if (watch_mode() == 2) {
@@ -434,7 +436,7 @@ static void scope_read(gb_state_t *st) {
                 if (lvl[i] > top) top = lvl[i];
                 lvl[i] *= 0.97f;
             }
-            st->scope[j] = (uint8_t)lroundf(top * 40);
+            st->scope[j] = (uint8_t)lroundf(top * 40) | (lock_get(param_i_get(cfg_gb_band), a) ? 0x80 : 0);
         }
         return;
     }
@@ -502,6 +504,16 @@ static void read_state(gb_state_t *st) {
     st->mfk   = gb_mfk;
     st->plan  = home_plan();
     st->ch    = band_channel(st->band, st->fa);
+    {
+        int32_t hf;
+        int     hc;
+        float   hdb;
+
+        if (watch_visiting(&hf, &hc, &hdb)) {      /* the scope keeps the channel it was listening to on the display */
+            st->fa = hf;
+            st->ch = hc;
+        }
+    }
     st->clar  = (int16_t)param_i_get(cfg_rit);
     st->flags = (tx ? GF_TX : 0) | (main_screen_freq_locked() ? GF_LOCK : 0) | (param_i_get(cfg_band_split) ? GF_SPLIT : 0) |
                 (param_i_get(cfg_band_current_vfo) == RADIO_VFO_B ? GF_VFOB : 0) |
@@ -538,7 +550,11 @@ static void read_state(gb_state_t *st) {
         st->swr10 = (int16_t)(swr * 10 + 0.5f);
         st->mbars = LV_CLAMP(0, (int)((swr - 1.0f) * METER_N / 2.0f + 0.5f), METER_N);          /* SWR 1 to 3 */
     } else {
-        st->sbars = (uint8_t)s_bars(meter_get_db());
+        int32_t hf;
+        int     hc;
+        float   hdb;
+
+        st->sbars = (uint8_t)s_bars(watch_visiting(&hf, &hc, &hdb) ? hdb : meter_get_db());
     }
     clock_power_get(&ext, &bat, &cap, &charge);
     gmtime_r(&now, &t);
@@ -959,6 +975,17 @@ static int watch_mode(void) { return wmode; }
 static int watch_n(void)    { return wn; }
 static int watch_cur(void)  { return wphase == WP_VISIT ? wvisit : whome; }
 
+static float whome_db = -121.0f;
+
+/* While a scope visit is under way: the channel it is listening to (frequency, number, last level) */
+static bool watch_visiting(int32_t *home_f, int *home_ch, float *home_db) {
+    if (wmode != W_SCOPE || wphase != WP_VISIT) return false;
+    *home_f  = band_base(wband, whome + 1);
+    *home_ch = whome + 1;
+    *home_db = whome_db;
+    return *home_f != 0;
+}
+
 static void watch_tune(int i) {
     int32_t f = band_base(wband, i + 1);
 
@@ -1069,6 +1096,7 @@ static void watch_timer_cb(lv_timer_t *t) {
     case WP_HOME: {
         if (!fresh) return;
         lvl[whome] = v;
+        whome_db   = db;
         bool active = wfloor_ok[whome] && db > wfloor[whome] + 9.0f;
 
         if (!wfloor_ok[whome]) {
@@ -1094,7 +1122,9 @@ static void watch_timer_cb(lv_timer_t *t) {
 
             do {
                 wnext = (wnext + 1) % wn;
-            } while ((wnext == dw_chan(0) - 1 || (dw && wnext == dw_chan(1) - 1) || wnext == whome) && ++guard < wn);
+            } while (((dw && (wnext == dw_chan(0) - 1 || wnext == dw_chan(1) - 1)) || wnext == whome || lock_get(wband, wnext)) &&
+                     ++guard < wn);
+            if (lock_get(wband, wnext) || wnext == whome) break;     /* nothing left to look at */
             wvisit = wnext;
             wphase = WP_VISIT;
             radio_set_scan_mute(true);
