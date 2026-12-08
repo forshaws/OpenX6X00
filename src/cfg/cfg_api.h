@@ -142,6 +142,10 @@ extern ParamInt         *cfg_gb_dwb;             // p_gb_dwb: its second channel
 extern ParamInt         *cfg_gb_scope;           // p_gb_scope: Georgie Boy scope mode
 extern ParamInt         *cfg_gb_spd;             // p_gb_spd: its speed, 1 to 3
 extern ParamInt         *cfg_gb_neg;             // p_gb_neg: Georgie Boy negative screen
+extern ParamInt         *cfg_gb_m1;              // p_gb_m1: Georgie Boy memory 1
+extern ParamInt         *cfg_gb_m2;              // p_gb_m2: Georgie Boy memory 2
+extern ParamInt         *cfg_gb_m3;              // p_gb_m3: Georgie Boy memory 3
+extern ParamInt         *cfg_gb_m4;              // p_gb_m4: Georgie Boy memory 4
 extern ParamInt         *cfg_gb_hang;            // p_gb_hang: Georgie Boy scan hang time, s
 extern ParamText        *cfg_gb_lock;            // p_gb_lock: Georgie Boy scan lockouts
 

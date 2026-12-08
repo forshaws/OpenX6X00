@@ -61,6 +61,13 @@ bool georgie_dw(void);
 void georgie_scope_toggle(void);
 bool georgie_scope(void);
 void georgie_spd_cycle(void);
+void georgie_mon_toggle(void);                 /* the monitor: the squelch open */
+bool georgie_mon(void);
+void georgie_gain_toggle(void);                /* RF gain LO 35, DX 63 */
+bool georgie_dx(void);
+int  georgie_mem_channel(int i);               /* M1 to M4 as 0..3: its channel, 0 empty */
+void georgie_mem_store(int i);
+void georgie_mem_recall(int i);
 int  georgie_spd(void);
 
 /* The main knob turned diff detents at old (screen_main.c): the channel steps of the chosen band, true when it did

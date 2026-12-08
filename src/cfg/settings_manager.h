@@ -762,6 +762,15 @@ class SettingsManager {
         StorageType::GLOBAL, pending_writes_, &global_params_};
     Parameter<int32_t> p_gb_spd{"gb_spd", 2, 1, 3,
         StorageType::GLOBAL, pending_writes_, &global_params_};
+    // Memories M1 to M4: 0 empty, else 0x10000 | mode << 10 | band << 7 | channel
+    Parameter<int32_t> p_gb_m1{"gb_m1", 0, 0, 0x7ffff,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    Parameter<int32_t> p_gb_m2{"gb_m2", 0, 0, 0x7ffff,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    Parameter<int32_t> p_gb_m3{"gb_m3", 0, 0, 0x7ffff,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    Parameter<int32_t> p_gb_m4{"gb_m4", 0, 0, 0x7ffff,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
     // The negative screen: the colour on black
     Parameter<int32_t> p_gb_neg{"gb_neg", 0, 0, 1,
         StorageType::GLOBAL, pending_writes_, &global_params_};

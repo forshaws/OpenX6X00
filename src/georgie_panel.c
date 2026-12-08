@@ -64,7 +64,7 @@
 #define ROGER_AMP     9000.0f    /* of 32767, before the Voice Messages gain */
 #define ASC_CREEP_DB  0.01f      /* the noise level let up every 100 ms while a signal holds it */
 
-enum { GM_NORMAL, GM_BAND, GM_COLOR, GM_CLAR, GM_ASC, GM_HANG, GM_DWA, GM_DWB, GM_SPD, GM_DIM, GM_STATES };
+enum { GM_NORMAL, GM_BAND, GM_COLOR, GM_CLAR, GM_ASC, GM_HANG, GM_DWA, GM_DWB, GM_SPD, GM_DIM, GM_RFG, GM_SWRP, GM_STATES };
 enum { GF_TX = 1, GF_LOCK = 2, GF_SPLIT = 4, GF_VFOB = 8, GF_SCAN = 16, GF_IFSHIFT = 32, GF_ASC = 64 };
 enum { GI_NB, GI_NR, GI_DNF, GI_VOX, GI_ATU, GI_ATT };
 
@@ -76,6 +76,8 @@ typedef struct {
     uint8_t  sbars, pbars, mbars;
     uint8_t  asc, emg, roger;   /* ASC level 0..3, EMG 0 normal 1 CH9 2 CH19, roger beep 0 off 1..3 */
     uint8_t  neg, pwrlv;        /* the negative screen, the power 0 LO 1 MED 2 HI */
+    uint8_t  mon, dx;           /* the monitor open, RF gain on DX */
+    int16_t  swrp;              /* SWR protection limit, tenths, 10 = off */
     uint8_t  dw, scopeon;       /* dual watch under way, scope mode under way */
     int16_t  swr10;             /* SWR on the air, tenths, 0 in RX */
     uint8_t  ovl;               /* a bar over the display: 0 none, 1 VOL, 2 SQL, 3 ASC trim */
@@ -114,6 +116,8 @@ static int32_t  emg_freq;
 static int      emg_mode;
 static uint32_t emg_grace;
 static bool     roger_busy;
+static bool     mon_on;             /* the monitor: the squelch held open */
+static int      mon_saved;
 static lv_timer_t *roger_timer;
 static void roger_timer_cb(lv_timer_t *t);
 
@@ -512,6 +516,9 @@ static void read_state(gb_state_t *st) {
 
         st->pwrlv = pw <= 2.5f ? 0 : pw <= 6.5f ? 1 : 2;
     }
+    st->mon   = (uint8_t)mon_on;
+    st->dx    = (uint8_t)(param_i_get(cfg_rfgain) >= 50);
+    st->swrp  = (int16_t)param_i_get(cfg_swr_protect);
     st->dw    = (uint8_t)(watch_mode() != 0 && param_i_get(cfg_gb_dw));
     st->scopeon = (uint8_t)(watch_mode() == 2);
     ovl_fill(st);
@@ -570,7 +577,7 @@ static void draw_lcd(const gb_state_t *st) {
         if (st->asc) text(320, 31, lvl_tag[st->asc & 3], true, 16, 1);
     }
     if (st->mfk != GM_NORMAL) {
-        static const char *const tag[GM_STATES] = {"", "BAND", "COLOUR", "CLAR", "ASC", "HANG", "WATCH A", "WATCH B", "SPEED", "DIM"};
+        static const char *const tag[GM_STATES] = {"", "BAND", "COLOUR", "CLAR", "ASC", "HANG", "WATCH A", "WATCH B", "SPEED", "DIM", "RF GAIN", "SWR PROT"};
 
         text(364, 30, tag[st->mfk], true, 17, 0);
     }
@@ -601,9 +608,12 @@ static void draw_lcd(const gb_state_t *st) {
         for (int i = 0; i < 4; i++) text(32 + sc[i].bar * 10.4f, 84, sc[i].s, true, 15, 1);
         /* the SWR's scale, 1 to 3, with the 2.0 mark halfway and its warning over it */
         text(32, 172, "1", true, 15, 1);
-        text(32 + 14 * 10.4f, 172, "2.0", st->swr10 >= 20, 15, 1);
+        int lim = st->swrp > 10 && st->swrp <= 30 ? st->swrp : st->swrp > 30 ? 30 : 20;
+
+        snprintf(s, sizeof(s), "%d.%d", lim / 10, lim % 10);
+        text(32 + (lim - 10) * 28 / 20 * 10.4f, 172, s, st->swr10 >= lim, 15, 1);
         text(334, 172, "3", true, 15, 2);
-        if (st->swr10 >= 20) text(150, 172, "HIGH!", true, 15, 1);
+        if (st->swr10 >= lim) text(150, 172, "HIGH!", true, 15, 1);
         text(334, 84, "+30dB", true, 15, 2);
     }
 
@@ -644,6 +654,9 @@ static void draw_lcd(const gb_state_t *st) {
     else snprintf(s, sizeof(s), "RGR");
     text(412, 258, s, st->roger, 17, 0);
     text(492, 258, "SCOPE", st->scopeon, 17, 0);
+    text(580, 258, "MON", st->mon, 17, 0);
+    text(644, 258, "LO", !st->dx, 17, 0);
+    text(684, 258, "DX", st->dx, 17, 0);
 }
 
 /* The scope: a bar for each channel scanned, the level heard there, fading, the one being looked at marked */
@@ -781,6 +794,8 @@ static const int   asc_attack_ms[4] = {0, 100, 200, 300};
  * signal is gone */
 static void asc_run(const gb_state_t *st) {
     int  lv = param_i_get(cfg_gb_asc);
+
+    if (mon_on) return;                 /* the monitor holds the squelch open */
     bool on = lv > 0 && !mode_ssb(st->mode) && st->mode != radio_mode_cw && st->mode != radio_mode_cwr &&
               scan_state() == SCAN_STOPPED;
 
@@ -1124,7 +1139,8 @@ static void poll_cb(lv_timer_t *t) {
                    (uint32_t)georgie_scan_running() << 12 | (uint32_t)georgie_scan_paused() << 13 |
                    (uint32_t)georgie_scan_locked_count() << 14 | (uint32_t)param_i_get(cfg_gb_neg) << 20 |
                    (uint32_t)param_i_get(cfg_gb_dw) << 21 | (uint32_t)param_i_get(cfg_gb_scope) << 22 |
-                   (uint32_t)param_i_get(cfg_gb_spd) << 23 | (uint32_t)georgie_pwr_level() << 25;
+                   (uint32_t)param_i_get(cfg_gb_spd) << 23 | (uint32_t)georgie_pwr_level() << 25 | (uint32_t)mon_on << 27 |
+                   (uint32_t)(param_i_get(cfg_rfgain) >= 50) << 28;
 
     if (sig != last_sig) {
         last_sig = sig;
@@ -1146,6 +1162,8 @@ static void delete_cb(lv_event_t *e) {
     scan_timer = NULL;
     lv_timer_del(roger_timer);
     roger_timer = NULL;
+    if (mon_on) param_i_set(cfg_squelch, mon_saved);
+    mon_on = false;
     watch_stop();
     lv_timer_del(watch_timer);
     watch_timer = NULL;
@@ -1226,7 +1244,8 @@ bool georgie_mfk(int dir) {
         static const char *const msg[GM_STATES] = {"MFK: normal", "Band: turn for A to F, N", "Colour: turn",
                                                     "Clarifier: turn", "ASC: turn for OFF LO MED HI", "Scan hang: turn",
                                                     "Watch A: turn for its channel", "Watch B: turn for its channel",
-                                                    "Scope speed: turn", "Dimmer: turn"};
+                                                    "Scope speed: turn", "Dimmer: turn", "RF gain: turn for LO or DX",
+                                                    "SWR protection: turn"};
         say(msg[gb_mfk]);
         return true;
     }
@@ -1279,6 +1298,20 @@ bool georgie_mfk(int dir) {
             param_i_set(pp, c);
             snprintf(s, sizeof(s), "Watch %c: channel %d", gb_mfk == GM_DWA ? 'A' : 'B', c);
             say(s);
+            return true;
+        }
+        case GM_RFG:
+            georgie_gain_toggle();
+            return true;
+        case GM_SWRP: {
+            int v = LV_CLAMP(10, param_i_get(cfg_swr_protect) + (dir > 0 ? 5 : -5), 50);
+
+            param_i_set(cfg_swr_protect, v);
+            if (v <= 10) say("SWR protection off");
+            else {
+                snprintf(s, sizeof(s), "SWR protection %d.%d", v / 10, v % 10);
+                say(s);
+            }
             return true;
         }
         case GM_SPD: {
@@ -1771,4 +1804,89 @@ bool georgie_dw(void) {
 
 bool georgie_scope(void) {
     return param_i_get(cfg_gb_scope) != 0;
+}
+
+/* ---- the monitor, the RF gain LO / DX, and the memories ---- */
+void georgie_mon_toggle(void) {
+    if (!mon_on) {
+        asc_release();                   /* the squelch back as the knob has it */
+        mon_saved = param_i_get(cfg_squelch);
+        mon_on    = true;
+        param_i_set(cfg_squelch, 0);
+        say("Monitor: squelch open");
+    } else {
+        mon_on = false;
+        param_i_set(cfg_squelch, mon_saved);
+        say("Monitor off");
+    }
+}
+
+bool georgie_mon(void) {
+    return mon_on;
+}
+
+#define GAIN_LO 35
+#define GAIN_DX 63
+
+void georgie_gain_toggle(void) {
+    bool dx = param_i_get(cfg_rfgain) >= 50;
+
+    param_i_set(cfg_rfgain, dx ? GAIN_LO : GAIN_DX);
+    say(dx ? "RF gain LO (local)" : "RF gain DX");
+}
+
+bool georgie_dx(void) {
+    return param_i_get(cfg_rfgain) >= 50;
+}
+
+static ParamInt *mem_param(int i) {
+    ParamInt *const p[4] = {cfg_gb_m1, cfg_gb_m2, cfg_gb_m3, cfg_gb_m4};
+
+    return p[LV_CLAMP(0, i, 3)];
+}
+
+/* The channel in memory i (0 to 3), 0 when it is empty */
+int georgie_mem_channel(int i) {
+    int v = param_i_get(mem_param(i));
+
+    return v & 0x10000 ? v & 0x7f : 0;
+}
+
+void georgie_mem_store(int i) {
+    int band = param_i_get(cfg_gb_band);
+    int ch   = band_channel(band, cparam_i_get(cfg_fg_freq));
+    char s[40];
+
+    if (ch < 1) {
+        say("Memory: tune a channel first");
+        return;
+    }
+    param_i_set(mem_param(i), 0x10000 | cparam_i_get(cfg_cur_mode) << 10 | band << 7 | ch);
+    snprintf(s, sizeof(s), "M%d stored: channel %d", i + 1, ch);
+    say(s);
+}
+
+void georgie_mem_recall(int i) {
+    int v = param_i_get(mem_param(i));
+    char s[40];
+
+    if (!(v & 0x10000)) {
+        snprintf(s, sizeof(s), "M%d is empty: hold it to store", i + 1);
+        say(s);
+        return;
+    }
+    if (radio_get_state() != RADIO_RX) {
+        say("Memory: not while transmitting");
+        return;
+    }
+    int ch = v & 0x7f, band = v >> 7 & 7, mode = v >> 10 & 0x3f;
+    int32_t f = band_base(band, ch);
+
+    if (!f || band >= BANDS) return;
+    emg = 0;
+    param_i_set(cfg_gb_band, band);
+    main_screen_set_freq(f);
+    cparam_i_set(cfg_cur_mode, mode);
+    snprintf(s, sizeof(s), "M%d: channel %d", i + 1, ch);
+    say(s);
 }

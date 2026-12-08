@@ -56,15 +56,17 @@ static void exit_cb(button_data_t *b) {
     dialog_destruct();
 }
 
-static button_data_t btn_band, btn_emg, btn_asc, btn_scan, btn_more;
+static button_data_t btn_mon, btn_emg, btn_asc, btn_scan, btn_more;
 static button_data_t btn_nb, btn_hicut, btn_ng, btn_pwr, btn_next;
-static button_data_t btn_beep, btn_dim, btn_neg, btn_watch, btn_back3;
+static button_data_t btn_beep, btn_gain, btn_neg, btn_watch, btn_next3;
+static button_data_t btn_m1, btn_m2, btn_m3, btn_m4, btn_back5;
 static button_data_t btn_dw, btn_wa, btn_wb, btn_scope, btn_back4;
 static button_data_t btn_lock, btn_hold, btn_hang, btn_unlock, btn_stop;
 
-static buttons_page_t page_main = {.items = {&btn_band, &btn_emg, &btn_asc, &btn_scan, &btn_more}};
+static buttons_page_t page_main = {.items = {&btn_mon, &btn_emg, &btn_asc, &btn_scan, &btn_more}};
 static buttons_page_t page_more = {.items = {&btn_nb, &btn_hicut, &btn_ng, &btn_pwr, &btn_next}};
-static buttons_page_t page_p3   = {.items = {&btn_beep, &btn_dim, &btn_neg, &btn_watch, &btn_back3}};
+static buttons_page_t page_p3   = {.items = {&btn_beep, &btn_gain, &btn_neg, &btn_watch, &btn_next3}};
+static buttons_page_t page_mem  = {.items = {&btn_m1, &btn_m2, &btn_m3, &btn_m4, &btn_back5}};
 static buttons_page_t page_watch = {.items = {&btn_dw, &btn_wa, &btn_wb, &btn_scope, &btn_back4}};
 static buttons_page_t page_scan = {.items = {&btn_lock, &btn_hold, &btn_hang, &btn_unlock, &btn_stop}};
 
@@ -78,6 +80,8 @@ static void marks_update(void) {
     buttons_mark(&btn_nb, param_i_get(cfg_nb) != 0);
     buttons_mark(&btn_hicut, param_i_get(cfg_nr) != 0);
     buttons_mark(&btn_ng, param_i_get(cfg_vox_on) != 0);
+    buttons_mark(&btn_mon, georgie_mon());
+    buttons_mark(&btn_gain, georgie_dx());
     buttons_mark(&btn_beep, georgie_beep() != 0);
     buttons_mark(&btn_neg, georgie_neg());
     buttons_mark(&btn_dw, georgie_dw());
@@ -93,6 +97,11 @@ void dialog_georgie_sync(void) {
     buttons_refresh(&btn_hang);
     buttons_refresh(&btn_unlock);
     buttons_refresh(&btn_pwr);
+    buttons_refresh(&btn_gain);
+    buttons_refresh(&btn_m1);
+    buttons_refresh(&btn_m2);
+    buttons_refresh(&btn_m3);
+    buttons_refresh(&btn_m4);
     buttons_refresh(&btn_beep);
     buttons_refresh(&btn_wa);
     buttons_refresh(&btn_wb);
@@ -127,6 +136,24 @@ static const char *beep_label(void) {
     return t[georgie_beep() & 3];
 }
 
+static const char *gain_label(void) {
+    return georgie_dx() ? "Gain:\nDX" : "Gain:\nLO";
+}
+
+static const char *mem_label(int i) {
+    static char s[4][16];
+    int         ch = georgie_mem_channel(i);
+
+    if (ch) snprintf(s[i], sizeof(s[i]), "M%d:\n%d", i + 1, ch);
+    else snprintf(s[i], sizeof(s[i]), "M%d:\n--", i + 1);
+    return s[i];
+}
+
+static const char *m1_label(void) { return mem_label(0); }
+static const char *m2_label(void) { return mem_label(1); }
+static const char *m3_label(void) { return mem_label(2); }
+static const char *m4_label(void) { return mem_label(3); }
+
 static const char *wa_label(void) {
     static char s[24];
 
@@ -159,9 +186,10 @@ static const char *unlock_label(void) {
     return s;
 }
 
-static void band_cb(button_data_t *b) {
+static void mon_cb(button_data_t *b) {
     (void)b;
-    georgie_next_band();
+    georgie_mon_toggle();
+    dialog_georgie_sync();
 }
 
 static void emg_cb(button_data_t *b) {
@@ -204,11 +232,35 @@ static void beep_cb(button_data_t *b) {
     dialog_georgie_sync();
 }
 
-static void dim_cb(button_data_t *b) {
+static void gain_cb(button_data_t *b) {
     (void)b;
-    georgie_mfk_select(GM_DIM_SEL);
-    buttons_load_page(home());
+    georgie_gain_toggle();
+    dialog_georgie_sync();
 }
+
+static void next3_cb(button_data_t *b) {
+    (void)b;
+    buttons_load_page(&page_mem);
+}
+
+static void mem_recall(int i) {
+    georgie_mem_recall(i);
+    dialog_georgie_sync();
+}
+
+static void mem_store(int i) {
+    georgie_mem_store(i);
+    dialog_georgie_sync();
+}
+
+static void m1_cb(button_data_t *b) { (void)b; mem_recall(0); }
+static void m2_cb(button_data_t *b) { (void)b; mem_recall(1); }
+static void m3_cb(button_data_t *b) { (void)b; mem_recall(2); }
+static void m4_cb(button_data_t *b) { (void)b; mem_recall(3); }
+static void m1_hold(button_data_t *b) { (void)b; mem_store(0); }
+static void m2_hold(button_data_t *b) { (void)b; mem_store(1); }
+static void m3_hold(button_data_t *b) { (void)b; mem_store(2); }
+static void m4_hold(button_data_t *b) { (void)b; mem_store(3); }
 
 static void neg_cb(button_data_t *b) {
     (void)b;
@@ -310,7 +362,7 @@ static void stop_cb(button_data_t *b) {
 
 /* The buttons: Band, EMG, ASC, Scan, More (the filters and the roger beep; held, it leaves the app). While the scan
  * runs its own page: Lockout, Hold, Hang time, Unlock all, Stop */
-static button_data_t btn_band   = {.type = BTN_TEXT, .label = "Band", .press = band_cb};
+static button_data_t btn_mon    = {.type = BTN_TEXT, .label = "Mon", .press = mon_cb};
 static button_data_t btn_emg    = {.type = BTN_TEXT_FN, .label_fn = emg_label, .press = emg_cb};
 static button_data_t btn_asc    = {.type = BTN_TEXT_FN, .label_fn = asc_label, .press = asc_cb};
 static button_data_t btn_scan   = {.type = BTN_TEXT, .label = "Scan", .press = scan_cb};
@@ -321,10 +373,15 @@ static button_data_t btn_ng     = {.type = BTN_TEXT, .label = "NG", .press = ng_
 static button_data_t btn_pwr    = {.type = BTN_TEXT_FN, .label_fn = pwr_label, .press = pwr_cb};
 static button_data_t btn_next   = {.type = BTN_TEXT, .label = "Next", .press = next_cb, .hold = exit_cb};
 static button_data_t btn_beep   = {.type = BTN_TEXT_FN, .label_fn = beep_label, .press = beep_cb};
-static button_data_t btn_dim    = {.type = BTN_TEXT, .label = "Dim", .press = dim_cb};
+static button_data_t btn_gain   = {.type = BTN_TEXT_FN, .label_fn = gain_label, .press = gain_cb};
 static button_data_t btn_neg    = {.type = BTN_TEXT, .label = "Neg", .press = neg_cb};
 static button_data_t btn_watch  = {.type = BTN_TEXT, .label = "Watch", .press = watch_cb};
-static button_data_t btn_back3  = {.type = BTN_TEXT, .label = "Back", .press = back_cb, .hold = exit_cb};
+static button_data_t btn_next3  = {.type = BTN_TEXT, .label = "Next", .press = next3_cb, .hold = exit_cb};
+static button_data_t btn_m1     = {.type = BTN_TEXT_FN, .label_fn = m1_label, .press = m1_cb, .hold = m1_hold};
+static button_data_t btn_m2     = {.type = BTN_TEXT_FN, .label_fn = m2_label, .press = m2_cb, .hold = m2_hold};
+static button_data_t btn_m3     = {.type = BTN_TEXT_FN, .label_fn = m3_label, .press = m3_cb, .hold = m3_hold};
+static button_data_t btn_m4     = {.type = BTN_TEXT_FN, .label_fn = m4_label, .press = m4_cb, .hold = m4_hold};
+static button_data_t btn_back5  = {.type = BTN_TEXT, .label = "Back", .press = back_cb, .hold = exit_cb};
 static button_data_t btn_dw     = {.type = BTN_TEXT, .label = "DW", .press = dw_cb};
 static button_data_t btn_wa     = {.type = BTN_TEXT_FN, .label_fn = wa_label, .press = wa_cb};
 static button_data_t btn_wb     = {.type = BTN_TEXT_FN, .label_fn = wb_label, .press = wb_cb};
