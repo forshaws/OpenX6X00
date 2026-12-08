@@ -741,8 +741,21 @@ class SettingsManager {
         StorageType::GLOBAL, pending_writes_, &global_params_};
     Parameter<int32_t> p_gb_band{"gb_band", 6, 0, 6,
         StorageType::GLOBAL, pending_writes_, &global_params_};
-    Parameter<int32_t> p_gb_asc{"gb_asc", 0, 0, 1,
+    // Georgie Boy: the automatic squelch, off / LO / MED / HI
+    Parameter<int32_t> p_gb_asc{"gb_asc", 0, 0, 3,
         StorageType::GLOBAL, pending_writes_, &global_params_};
+    // ASC trim, dB over the level the ASC sets (the squelch turned, VOL pressed to SQ, while the ASC is on)
+    Parameter<int32_t> p_gb_trim{"gb_trim", 0, -10, 20,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    // Roger beep (a K, 650 Hz, 12 wpm) at the end of a transmission
+    Parameter<int32_t> p_gb_roger{"gb_roger", 0, 0, 1,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    // Scan hang time, seconds
+    Parameter<int32_t> p_gb_hang{"gb_hang", 3, 1, 10,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    // Channels locked out of the scan: twenty hex digits (80 channels) for each of the seven bands
+    Parameter<std::string> p_gb_lock{"gb_lock", "", gb_lock_validate,
+        StorageType::GLOBAL, pending_writes_, {}, &global_params_};
     // CW tune and WPM (Settings > Display > MAIN SCREEN, live, #308): in CW the CW Tuner's bars and the decoder's
     // speed on the spectrum (0, as up to v0.3.13) or in the frequency strip, between the band and the frequency (1,
     // freq_strip.c), back on the spectrum while the strip has no room for them
@@ -1290,6 +1303,7 @@ class SettingsManager {
 
     // A country code as p_country keeps it: two letters in capitals, anything else "" (none set). Pure function
     static std::string country_validate(const std::string &val);
+    static std::string gb_lock_validate(const std::string &val);
     static std::string meteo_place_validate(const std::string &val);
 
     // The boot sound's own text as p_boot_text keeps it (boot_cw_clean). Pure function

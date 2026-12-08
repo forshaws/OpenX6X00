@@ -21,8 +21,31 @@ lv_obj_t *georgie_panel_init(lv_obj_t *parent, lv_coord_t height);
 bool georgie_mfk(int dir);
 void georgie_next_band(void);
 void georgie_next_color(void);
-void georgie_toggle_asc(void);
+
+/* The ASC button: off, LO, MED, HI in turn (0..3) */
+void georgie_asc_cycle(void);
+int  georgie_asc_level(void);
+
+/* EMG: channel 9, then 19, then back where it was; the state 0 normal, 1 CH9, 2 CH19 */
+void georgie_emg(void);
+int  georgie_emg_state(void);
+
+/* The scan: the button starts it; while it runs the scan's own controls (hold, lockout of the channel, hang time) */
 void georgie_scan_toggle(void);
+bool georgie_scan_running(void);
+bool georgie_scan_paused(void);
+void georgie_scan_stop(void);
+void georgie_scan_hold(void);
+void georgie_scan_lockout(void);
+void georgie_scan_unlock_all(void);
+int  georgie_scan_locked_count(void);
+void georgie_scan_hang_cycle(void);
+int  georgie_scan_hang(void);
+
+/* The VOL knob in the app: a turn sets the volume, or after the press the squelch (the ASC trim while it is on), a bar
+ * over the display for a few seconds */
+void georgie_vol(int dir);
+void georgie_vol_press(void);
 
 /* The main knob turned diff detents at old (screen_main.c): the channel steps of the chosen band, true when it did
  * that (false when the radio is not on the 27 MHz channels: the knob tunes as it does) */

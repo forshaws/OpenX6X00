@@ -11,12 +11,15 @@
 #include "buttons.h"
 #include "georgie_panel.h"
 #include "gui_events.h"
+#include "cfg/cfg_api.h"
 #include "keyboard.h"
+#include "msg_box.h"
 #include "params/params.h"
 #include "radio.h"
 #include "screen_main.h"
 #include "theme.h"
 
+#include <stdio.h>
 #include <strings.h>
 
 static bool switching;      /* the theme is being put on: the window closes and opens again, nothing to restore */
@@ -48,43 +51,190 @@ static void restore_async(void *arg) {
     if (theme_georgie) main_screen_set_theme(params.theme_name.x);
 }
 
-static void band_cb(button_data_t *b) {
-    (void)b;
-    georgie_next_band();
-}
-
-static void color_cb(button_data_t *b) {
-    (void)b;
-    georgie_next_color();
-}
-
-static void asc_cb(button_data_t *b) {
-    (void)b;
-    georgie_toggle_asc();
-}
-
-static void scan_cb(button_data_t *b) {
-    (void)b;
-    georgie_scan_toggle();
-}
-
 static void exit_cb(button_data_t *b) {
     (void)b;
     dialog_destruct();
 }
 
-static button_data_t btn_band   = {.type = BTN_TEXT, .label = "Band", .press = band_cb};
-static button_data_t btn_color  = {.type = BTN_TEXT, .label = "Colour", .press = color_cb};
-static button_data_t btn_asc    = {.type = BTN_TEXT, .label = "ASC", .press = asc_cb};
-static button_data_t btn_scan   = {.type = BTN_TEXT, .label = "Scan", .press = scan_cb};
-static button_data_t btn_exit   = {.type = BTN_TEXT, .label = "Exit", .press = exit_cb};
+static button_data_t btn_band, btn_emg, btn_asc, btn_scan, btn_more;
+static button_data_t btn_nb, btn_hicut, btn_ng, btn_roger, btn_back;
+static button_data_t btn_lock, btn_hold, btn_hang, btn_unlock, btn_stop;
 
-static buttons_page_t page = {.items = {&btn_band, &btn_color, &btn_asc, &btn_scan, &btn_exit}};
+static buttons_page_t page_main = {.items = {&btn_band, &btn_emg, &btn_asc, &btn_scan, &btn_more}};
+static buttons_page_t page_more = {.items = {&btn_nb, &btn_hicut, &btn_ng, &btn_roger, &btn_back}};
+static buttons_page_t page_scan = {.items = {&btn_lock, &btn_hold, &btn_hang, &btn_unlock, &btn_stop}};
+
+/* The page the app's own buttons come back to: the scan's while it runs */
+static buttons_page_t *home(void) {
+    return georgie_scan_running() ? &page_scan : &page_main;
+}
+
+/* The marks of the filter buttons as the settings are */
+static void marks_update(void) {
+    buttons_mark(&btn_nb, param_i_get(cfg_nb) != 0);
+    buttons_mark(&btn_hicut, param_i_get(cfg_nr) != 0);
+    buttons_mark(&btn_ng, param_i_get(cfg_vox_on) != 0);
+    buttons_mark(&btn_roger, param_i_get(cfg_gb_roger) != 0);
+}
+
+void dialog_georgie_sync(void) {
+    if (!dialog_type_is_run(dialog_georgie)) return;
+    marks_update();
+    buttons_refresh(&btn_emg);
+    buttons_refresh(&btn_asc);
+    buttons_refresh(&btn_hold);
+    buttons_refresh(&btn_hang);
+    buttons_refresh(&btn_unlock);
+
+    buttons_page_t *cur = buttons_get_cur_page();
+
+    if (georgie_scan_running() && cur == &page_main) buttons_load_page(&page_scan);
+    else if (!georgie_scan_running() && cur == &page_scan) buttons_load_page(&page_main);
+}
+
+static const char *emg_label(void) {
+    static const char *const t[3] = {"EMG:\nNORM", "EMG:\n9", "EMG:\n19"};
+
+    return t[georgie_emg_state() % 3];
+}
+
+static const char *asc_label(void) {
+    static const char *const t[4] = {"ASC:\nOFF", "ASC:\nLO", "ASC:\nMED", "ASC:\nHI"};
+
+    return t[georgie_asc_level() & 3];
+}
+
+static const char *hold_label(void) {
+    return georgie_scan_paused() ? "Resume" : "Hold";
+}
+
+static const char *hang_label(void) {
+    static char s[24];
+
+    snprintf(s, sizeof(s), "Hang:\n%d s", georgie_scan_hang());
+    return s;
+}
+
+static const char *unlock_label(void) {
+    static char s[24];
+
+    snprintf(s, sizeof(s), "Unlock:\n%d", georgie_scan_locked_count());
+    return s;
+}
+
+static void band_cb(button_data_t *b) {
+    (void)b;
+    georgie_next_band();
+}
+
+static void emg_cb(button_data_t *b) {
+    (void)b;
+    georgie_emg();
+    dialog_georgie_sync();
+}
+
+static void asc_cb(button_data_t *b) {
+    (void)b;
+    georgie_asc_cycle();
+    dialog_georgie_sync();
+}
+
+static void scan_cb(button_data_t *b) {
+    (void)b;
+    georgie_scan_toggle();
+    dialog_georgie_sync();
+}
+
+static void more_cb(button_data_t *b) {
+    (void)b;
+    buttons_load_page(&page_more);
+}
+
+static void back_cb(button_data_t *b) {
+    (void)b;
+    buttons_load_page(home());
+}
+
+static void toggle(ParamInt *p, const char *name) {
+    int on = !param_i_get(p);
+
+    param_i_set(p, on);
+    msg_update_text_fmt("%s %s", name, on ? "on" : "off");
+    dialog_georgie_sync();
+}
+
+static void nb_cb(button_data_t *b) {
+    (void)b;
+    toggle(cfg_nb, "ANL NB");
+}
+
+static void hicut_cb(button_data_t *b) {
+    (void)b;
+    toggle(cfg_nr, "HI-CUT (NR)");
+}
+
+static void ng_cb(button_data_t *b) {
+    (void)b;
+    toggle(cfg_vox_on, "NG (VOX)");
+}
+
+static void roger_cb(button_data_t *b) {
+    (void)b;
+    toggle(cfg_gb_roger, "Roger beep");
+}
+
+static void lock_cb(button_data_t *b) {
+    (void)b;
+    georgie_scan_lockout();
+    dialog_georgie_sync();
+}
+
+static void hold_cb(button_data_t *b) {
+    (void)b;
+    georgie_scan_hold();
+    dialog_georgie_sync();
+}
+
+static void hang_cb(button_data_t *b) {
+    (void)b;
+    georgie_scan_hang_cycle();
+    dialog_georgie_sync();
+}
+
+static void unlock_cb(button_data_t *b) {
+    (void)b;
+    georgie_scan_unlock_all();
+    dialog_georgie_sync();
+}
+
+static void stop_cb(button_data_t *b) {
+    (void)b;
+    georgie_scan_stop();
+    dialog_georgie_sync();
+}
+
+/* The buttons: Band, EMG, ASC, Scan, More (the filters and the roger beep; held, it leaves the app). While the scan
+ * runs its own page: Lockout, Hold, Hang time, Unlock all, Stop */
+static button_data_t btn_band   = {.type = BTN_TEXT, .label = "Band", .press = band_cb};
+static button_data_t btn_emg    = {.type = BTN_TEXT_FN, .label_fn = emg_label, .press = emg_cb};
+static button_data_t btn_asc    = {.type = BTN_TEXT_FN, .label_fn = asc_label, .press = asc_cb};
+static button_data_t btn_scan   = {.type = BTN_TEXT, .label = "Scan", .press = scan_cb};
+static button_data_t btn_more   = {.type = BTN_TEXT, .label = "More", .press = more_cb, .hold = exit_cb};
+static button_data_t btn_nb     = {.type = BTN_TEXT, .label = "ANL NB", .press = nb_cb};
+static button_data_t btn_hicut  = {.type = BTN_TEXT, .label = "HI-CUT", .press = hicut_cb};
+static button_data_t btn_ng     = {.type = BTN_TEXT, .label = "NG", .press = ng_cb};
+static button_data_t btn_roger  = {.type = BTN_TEXT, .label = "Roger", .press = roger_cb};
+static button_data_t btn_back   = {.type = BTN_TEXT, .label = "Back", .press = back_cb, .hold = exit_cb};
+static button_data_t btn_lock   = {.type = BTN_TEXT, .label = "Lockout", .press = lock_cb};
+static button_data_t btn_hold   = {.type = BTN_TEXT_FN, .label_fn = hold_label, .press = hold_cb};
+static button_data_t btn_hang   = {.type = BTN_TEXT_FN, .label_fn = hang_label, .press = hang_cb};
+static button_data_t btn_unlock = {.type = BTN_TEXT_FN, .label_fn = unlock_label, .press = unlock_cb};
+static button_data_t btn_stop   = {.type = BTN_TEXT, .label = "Stop", .press = stop_cb};
 
 /* Another menu on the buttons (VOL, MFK): the key brings the app's own back first */
 static bool buttons_back(void) {
-    if (buttons_get_cur_page() == &page) return false;
-    buttons_load_page(&page);
+    if (buttons_get_cur_page() == home()) return false;
+    buttons_load_page(home());
     return true;
 }
 
@@ -106,11 +256,14 @@ static void key_cb(lv_event_t *e) {
             break;
         case KEY_VOL_LEFT_EDIT:
         case KEY_VOL_LEFT_SELECT:
-            radio_change_vol(-1);
+            georgie_vol(-1);
             break;
         case KEY_VOL_RIGHT_EDIT:
         case KEY_VOL_RIGHT_SELECT:
-            radio_change_vol(1);
+            georgie_vol(1);
+            break;
+        case KEY_VOL_PRESS:
+            georgie_vol_press();
             break;
         default:
             break;
@@ -131,7 +284,7 @@ static dialog_t dialog = {
     .run          = false,
     .construct_cb = construct_cb,
     .destruct_cb  = destruct_cb,
-    .btn_page     = &page,
+    .btn_page     = &page_main,
 };
 
 dialog_t *dialog_georgie = &dialog;
@@ -148,6 +301,7 @@ static void construct_cb(lv_obj_t *parent) {
     lv_obj_add_event_cb(dialog.obj, click_cb, LV_EVENT_CLICKED, NULL);
     lv_group_focus_obj(dialog.obj);
     lv_group_set_editing(keyboard_group, true);
+    marks_update();
     if (!theme_georgie) lv_async_call(switch_async, NULL);
 }
 

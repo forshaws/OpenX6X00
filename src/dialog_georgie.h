@@ -16,6 +16,10 @@ extern dialog_t *dialog_georgie;
 /* The theme again in the colour set, the app (if open) put back on it */
 void dialog_georgie_retheme(void);
 
+/* The buttons' texts and marks as the settings are now, and the page for the scan while it runs (georgie_panel.c calls it
+ * when one of them changes) */
+void dialog_georgie_sync(void);
+
 #ifdef __cplusplus
 }
 #endif

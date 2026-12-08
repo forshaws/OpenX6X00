@@ -133,7 +133,11 @@ extern ParamInt         *cfg_callsign_show;      // p_callsign_show: the callsig
 extern ParamInt         *cfg_freq_one_dot;       // p_freq_one_dot: 14.074000 on the main screen (#344)
 extern ParamInt         *cfg_gb_color;           // p_gb_color: Georgie Boy backlight colour
 extern ParamInt         *cfg_gb_band;            // p_gb_band: Georgie Boy band letter A..F (0..5)
-extern ParamInt         *cfg_gb_asc;             // p_gb_asc: Georgie Boy automatic squelch
+extern ParamInt         *cfg_gb_asc;             // p_gb_asc: Georgie Boy automatic squelch, 0 off, 1 LO, 2 MED, 3 HI
+extern ParamInt         *cfg_gb_trim;            // p_gb_trim: ASC trim, dB
+extern ParamInt         *cfg_gb_roger;           // p_gb_roger: Georgie Boy roger beep
+extern ParamInt         *cfg_gb_hang;            // p_gb_hang: Georgie Boy scan hang time, s
+extern ParamText        *cfg_gb_lock;            // p_gb_lock: Georgie Boy scan lockouts
 
 // VOX
 extern ParamInt *cfg_vox_on;   // p_vox_en
