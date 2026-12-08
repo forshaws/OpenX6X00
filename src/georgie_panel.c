@@ -434,7 +434,7 @@ static void scope_read(gb_state_t *st) {
             if (b <= a) b = a + 1;
             for (int i = a; i < b && i < cnt; i++) {
                 if (lvl[i] > top) top = lvl[i];
-                lvl[i] *= 0.97f;
+                lvl[i] *= 0.985f;    /* a few seconds to fade: the band as it has been */
             }
             st->scope[j] = (uint8_t)lroundf(top * 40) | (lock_get(param_i_get(cfg_gb_band), a) ? 0x80 : 0);
         }
@@ -504,16 +504,6 @@ static void read_state(gb_state_t *st) {
     st->mfk   = gb_mfk;
     st->plan  = home_plan();
     st->ch    = band_channel(st->band, st->fa);
-    {
-        int32_t hf;
-        int     hc;
-        float   hdb;
-
-        if (watch_visiting(&hf, &hc, &hdb)) {      /* the scope keeps the channel it was listening to on the display */
-            st->fa = hf;
-            st->ch = hc;
-        }
-    }
     st->clar  = (int16_t)param_i_get(cfg_rit);
     st->flags = (tx ? GF_TX : 0) | (main_screen_freq_locked() ? GF_LOCK : 0) | (param_i_get(cfg_band_split) ? GF_SPLIT : 0) |
                 (param_i_get(cfg_band_current_vfo) == RADIO_VFO_B ? GF_VFOB : 0) |
@@ -996,6 +986,23 @@ static void watch_tune(int i) {
     wtuned_seq = meter_seq();
 }
 
+/* A look at another channel: the base's receiver only, the dial (the VFO's settings, the screen) stays where it is.
+ * radio_set_freq holds the transmitter off the dial at 0 W while it is away; the way back lets it go */
+static void watch_visit(int i) {
+    int32_t fg = cparam_i_get(cfg_fg_freq);
+    int32_t f  = fg + band_base(wband, i + 1) - band_base(wband, whome + 1);
+
+    if (!band_base(wband, i + 1) || !band_base(wband, whome + 1)) return;
+    radio_set_freq(f);
+    wtuned_seq = meter_seq();
+}
+
+static void watch_back(void) {
+    if (param_i_get(cfg_gb_dw)) watch_tune(whome);
+    radio_set_freq_dial();
+    wtuned_seq = meter_seq();
+}
+
 static int dw_chan(int which) {
     int c = param_i_get(which ? cfg_gb_dwb : cfg_gb_dwa);
 
@@ -1009,6 +1016,10 @@ static int dwell_ms(void) {
 }
 
 static void watch_stop(void) {
+    if (wphase == WP_VISIT) {
+        wphase = WP_HOME;
+        radio_set_freq_dial();
+    }
     if (wmode) radio_set_scan_mute(false);
     wmode = W_OFF;
     if (cfg_gb_dw) param_i_set(cfg_gb_dw, 0);
@@ -1032,6 +1043,10 @@ static void watch_timer_cb(lv_timer_t *t) {
             param_i_set(cfg_gb_scope, 0);
             return;
         }
+        if (wphase == WP_VISIT) {
+            wphase = WP_HOME;
+            radio_set_freq_dial();
+        }
         radio_set_scan_mute(false);
         wmode = want;
         if (!wmode) return;
@@ -1050,17 +1065,26 @@ static void watch_timer_cb(lv_timer_t *t) {
         memset(wfloor_ok, 0, sizeof(wfloor_ok));
         wphase = WP_HOME;
         wat    = now;
-        watch_home_set();
+        if (param_i_get(cfg_gb_dw)) {
+            watch_home_set();
+        } else {                                  /* the scope alone: the radio stays where it is */
+            wtuned     = cparam_i_get(cfg_fg_freq);
+            wtuned_seq = meter_seq();
+        }
     }
     if (!wmode) return;
     if (param_i_get(cfg_gb_band) != wband) {      /* the band was changed: start again on it */
+        if (wphase == WP_VISIT) {
+            wphase = WP_HOME;
+            radio_set_freq_dial();
+        }
         wmode = W_OFF;
         return;
     }
     if (radio_get_state() != RADIO_RX) {          /* on the air: home, and wait */
         if (wphase == WP_VISIT) {
             wphase = WP_HOME;
-            watch_tune(whome);
+            watch_back();
         }
         radio_set_scan_mute(false);
         wat = now + 300;
@@ -1069,6 +1093,7 @@ static void watch_timer_cb(lv_timer_t *t) {
     if (wtuned && cparam_i_get(cfg_fg_freq) != wtuned) {   /* tuned by hand: that is home now, hold there for the hang */
         int ch = band_channel(wband, cparam_i_get(cfg_fg_freq));
 
+        if (wphase == WP_VISIT) radio_set_freq_dial();     /* away on a look: the receiver to the dial, the transmitter free */
         if (ch > 0) whome = ch - 1;
         wtuned    = cparam_i_get(cfg_fg_freq);
         wtuned_seq = meter_seq();
@@ -1088,10 +1113,9 @@ static void watch_timer_cb(lv_timer_t *t) {
     switch (wphase) {
     case WP_VISIT:
         if (!fresh) return;
-        if (v > lvl[wvisit]) lvl[wvisit] = v;
-        else lvl[wvisit] = lvl[wvisit] * 0.5f + v * 0.5f;
+        if (v > lvl[wvisit]) lvl[wvisit] = v;       /* a peak stays, and fades on the screen (scope_read) */
         wphase = WP_HOME;
-        watch_tune(whome);
+        watch_back();
         break;
     case WP_HOME: {
         if (!fresh) return;
@@ -1128,7 +1152,7 @@ static void watch_timer_cb(lv_timer_t *t) {
             wvisit = wnext;
             wphase = WP_VISIT;
             radio_set_scan_mute(true);
-            watch_tune(wvisit);
+            watch_visit(wvisit);
         } else {
             radio_set_scan_mute(true);
             watch_tune(whome);
