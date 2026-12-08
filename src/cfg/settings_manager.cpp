@@ -1247,16 +1247,20 @@ std::string SettingsManager::encoder_bind_validate(const std::string &val) {
     return result;
 }
 
-/* The Georgie Boy lockouts as kept: lower-case hex digits only, 140 at most (20 for each of the seven bands) */
+/* The Georgie Boy lockouts as kept: "g" then lower-case hex digits, 140 at most (20 for each of the seven bands); "" for
+ * none. The letter keeps the params table (a column of INTEGER affinity) from reading the digits as a number */
 std::string SettingsManager::gb_lock_validate(const std::string &val) {
     std::string out;
 
-    for (char c : val) {
+    for (size_t k = 0; k < val.size(); k++) {
+        char c = val[k];
+
+        if (k == 0 && (c == 'g' || c == 'G')) continue;
         if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
         if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) out += c;
         if (out.size() >= 140) break;
     }
-    return out;
+    return out.empty() ? out : "g" + out;
 }
 
 std::string SettingsManager::country_validate(const std::string &val) {

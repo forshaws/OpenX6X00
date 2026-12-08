@@ -31,6 +31,8 @@
 #include "radio.h"
 #include "radio_types.h"
 #include "scan.h"
+#include "screen_idle.h"
+#include "screen_light.h"
 #include "screen_main.h"
 #include "smeter.h"
 #include "theme.h"
@@ -50,6 +52,7 @@
 #define UNITS_H   262.0f
 #define LCD_H     340            /* px: the display's height on the screen, the scope and the info line below it */
 #define METER_N   28             /* segments in a bar */
+#define BANDS_CH_MAX 120
 #define SCOPE_MAX 120            /* bars of the scope at most (more channels share them) */
 
 /* ---- what the receiver does (calibrate on the bench: ponytail) ---- */
@@ -57,12 +60,11 @@
 #define ASC_DB_LO     (-121.0f)  /* the S-meter's dB at squelch 0 ... */
 #define ASC_DB_HI     (-33.0f)   /* ... and at BOARD_SQL_MAX: a straight line, a guess until measured */
 #define ASC_HANG_MS   500        /* the squelch stays open this long after the signal has gone under the level */
-#define ROGER_HZ      650        /* the roger beep: a K at 12 wpm */
-#define ROGER_UNIT_MS 100
+#define ROGER_HZ      650        /* the roger beep 1: a K at 15 wpm */
 #define ROGER_AMP     9000.0f    /* of 32767, before the Voice Messages gain */
 #define ASC_CREEP_DB  0.01f      /* the noise level let up every 100 ms while a signal holds it */
 
-enum { GM_NORMAL, GM_BAND, GM_COLOR, GM_CLAR, GM_ASC, GM_HANG, GM_STATES };
+enum { GM_NORMAL, GM_BAND, GM_COLOR, GM_CLAR, GM_ASC, GM_HANG, GM_DWA, GM_DWB, GM_SPD, GM_DIM, GM_STATES };
 enum { GF_TX = 1, GF_LOCK = 2, GF_SPLIT = 4, GF_VFOB = 8, GF_SCAN = 16, GF_IFSHIFT = 32, GF_ASC = 64 };
 enum { GI_NB, GI_NR, GI_DNF, GI_VOX, GI_ATU, GI_ATT };
 
@@ -72,7 +74,10 @@ typedef struct {
     uint8_t  flags;
     uint8_t  ind;               /* 1 << I_ */
     uint8_t  sbars, pbars, mbars;
-    uint8_t  asc, emg, roger;   /* ASC level 0..3, EMG 0 normal 1 CH9 2 CH19, roger beep on */
+    uint8_t  asc, emg, roger;   /* ASC level 0..3, EMG 0 normal 1 CH9 2 CH19, roger beep 0 off 1..3 */
+    uint8_t  neg, pwrlv;        /* the negative screen, the power 0 LO 1 MED 2 HI */
+    uint8_t  dw, scopeon;       /* dual watch under way, scope mode under way */
+    int16_t  swr10;             /* SWR on the air, tenths, 0 in RX */
     uint8_t  ovl;               /* a bar over the display: 0 none, 1 VOL, 2 SQL, 3 ASC trim */
     int16_t  ovl_v, ovl_max;
     char     ovl_txt[20];
@@ -123,17 +128,26 @@ int georgie_color(void) {
 
 #define INK_HEX 0x1a1206
 
+/* The glass: the colour, or black on the negative screen, where the colour is the ink */
+static uint32_t bg_hex(int color, bool neg) {
+    return neg ? 0x000000 : theme_georgie_glass(color);
+}
+
+static lv_color_t bgc(void) {
+    return lv_color_hex(bg_hex(shown.color, shown.neg));
+}
+
 static lv_color_t ink(void) {
-    return lv_color_hex(INK_HEX);
+    return shown.neg ? lv_color_hex(theme_georgie_glass(shown.color)) : lv_color_hex(INK_HEX);
 }
 
 static lv_color_t ghost(void) {
-    return lv_color_mix(ink(), lv_color_hex(theme_georgie_glass(shown.color)), 30);
+    return lv_color_mix(ink(), bgc(), 30);
 }
 
 /* The unlit segments of the fourteen-segment cells: fainter than the others, or the line reads as a tangle */
 static lv_color_t faint(void) {
-    return lv_color_mix(ink(), lv_color_hex(theme_georgie_glass(shown.color)), 8);
+    return lv_color_mix(ink(), bgc(), shown.neg ? 14 : 8);
 }
 
 static lv_color_t tone(bool lit) {
@@ -295,6 +309,7 @@ static uint16_t glyph14(char c) {
         case 'F': return BIT14(GS_A) | BIT14(GS_F) | BIT14(GS_E) | BIT14(GS_G1) | BIT14(GS_G2);
         case 'H': return BIT14(GS_E) | BIT14(GS_F) | BIT14(GS_B) | BIT14(GS_C) | BIT14(GS_G1) | BIT14(GS_G2);
         case 'K': return BIT14(GS_F) | BIT14(GS_E) | BIT14(GS_G1) | BIT14(GS_J) | BIT14(GS_M);
+        case 'W': return BIT14(GS_F) | BIT14(GS_E) | BIT14(GS_B) | BIT14(GS_C) | BIT14(GS_K) | BIT14(GS_M);
         case 'M': return BIT14(GS_E) | BIT14(GS_F) | BIT14(GS_B) | BIT14(GS_C) | BIT14(GS_H) | BIT14(GS_J);
         case 'U': return BIT14(GS_F) | BIT14(GS_E) | BIT14(GS_D) | BIT14(GS_C) | BIT14(GS_B);
         case 'V': return BIT14(GS_F) | BIT14(GS_E) | BIT14(GS_K) | BIT14(GS_J);
@@ -391,7 +406,34 @@ static int s_bars(float db) {
     return LV_CLAMP(0, n, METER_N);
 }
 
+static void say(const char *what);
+static int watch_mode(void);
+static int watch_cur(void);
+static int watch_n(void);
+
 static void scope_read(gb_state_t *st) {
+    if (watch_mode() == 2) {
+        int cnt = watch_n(), c = watch_cur();
+
+        st->scope_cur = -1;
+        if (cnt <= 0) return;
+        int n = cnt < SCOPE_MAX ? cnt : SCOPE_MAX;
+
+        st->scope_n = (int16_t)n;
+        if (c >= 0 && c < cnt) st->scope_cur = (int16_t)((long)c * n / cnt);
+        for (int j = 0; j < n; j++) {
+            int   a = (int)((long)j * cnt / n), b = (int)((long)(j + 1) * cnt / n);
+            float top = 0;
+
+            if (b <= a) b = a + 1;
+            for (int i = a; i < b && i < cnt; i++) {
+                if (lvl[i] > top) top = lvl[i];
+                lvl[i] *= 0.97f;
+            }
+            st->scope[j] = (uint8_t)lroundf(top * 40);
+        }
+        return;
+    }
     int cnt = scan_count();
 
     st->scope_cur = -1;
@@ -464,6 +506,14 @@ static void read_state(gb_state_t *st) {
     st->asc   = (uint8_t)param_i_get(cfg_gb_asc);
     st->emg   = (uint8_t)emg;
     st->roger = (uint8_t)param_i_get(cfg_gb_roger);
+    st->neg   = (uint8_t)(param_i_get(cfg_gb_neg) != 0);
+    {
+        float pw = param_f_get(cfg_pwr);
+
+        st->pwrlv = pw <= 2.5f ? 0 : pw <= 6.5f ? 1 : 2;
+    }
+    st->dw    = (uint8_t)(watch_mode() != 0 && param_i_get(cfg_gb_dw));
+    st->scopeon = (uint8_t)(watch_mode() == 2);
     ovl_fill(st);
     st->ind   = (param_i_get(cfg_nb) ? 1 << GI_NB : 0) | (param_i_get(cfg_nr) ? 1 << GI_NR : 0) |
                 (param_i_get(cfg_dnf) ? 1 << GI_DNF : 0) | (param_i_get(cfg_vox_on) ? 1 << GI_VOX : 0) |
@@ -471,14 +521,15 @@ static void read_state(gb_state_t *st) {
 
     float pwr = 0, swr = 1, ext, bat;
     uint8_t cap;
-    bool charge, greyed = false;
+    bool charge;
     time_t now = time(NULL);
     struct tm t;
 
     if (tx) {
         tx_info_get(&pwr, &swr);
         st->pbars = LV_CLAMP(0, (int)(pwr * METER_N / 10 + 0.5f), METER_N);                     /* 0..10 W */
-        st->mbars = LV_CLAMP(0, (int)(tx_info_get_alc(&greyed) * METER_N / 10 + 0.5f), METER_N); /* ALC 0..10 */
+        st->swr10 = (int16_t)(swr * 10 + 0.5f);
+        st->mbars = LV_CLAMP(0, (int)((swr - 1.0f) * METER_N / 2.0f + 0.5f), METER_N);          /* SWR 1 to 3 */
     } else {
         st->sbars = (uint8_t)s_bars(meter_get_db());
     }
@@ -500,7 +551,7 @@ static void draw_lcd(const gb_state_t *st) {
     /* the top row */
     text(40, 66, "TX", tx, 42, 0);
     {
-        lv_color_t c = tone(true);    /* the note, always on the glass */
+        lv_color_t c = tone(st->roger != 0);    /* the note: lit with a roger beep set */
 
         rectu(156, 56, 166, 64, c);
         seg(165.5f, 60, 165.5f, 40, 3, c);
@@ -519,7 +570,7 @@ static void draw_lcd(const gb_state_t *st) {
         if (st->asc) text(320, 31, lvl_tag[st->asc & 3], true, 16, 1);
     }
     if (st->mfk != GM_NORMAL) {
-        static const char *const tag[GM_STATES] = {"", "BAND", "COLOUR", "CLAR", "ASC", "HANG"};
+        static const char *const tag[GM_STATES] = {"", "BAND", "COLOUR", "CLAR", "ASC", "HANG", "WATCH A", "WATCH B", "SPEED", "DIM"};
 
         text(364, 30, tag[st->mfk], true, 17, 0);
     }
@@ -534,7 +585,7 @@ static void draw_lcd(const gb_state_t *st) {
     /* the bars: 28 segments flat, S, RF power, and the ALC where the CB set has its microphone gain */
     {
         const struct { const char *nm; int top, h, ly, lit; } row[3] = {
-            {"SRF1", 92, 26, 84, st->sbars}, {"RF PWR", 140, 18, 134, st->pbars}, {"MIC GAIN", 178, 18, 172, st->mbars}};
+            {"SRF1", 92, 26, 84, st->sbars}, {"RF PWR", 140, 18, 134, st->pbars}, {"SWR", 178, 18, 172, st->mbars}};
 
         for (int k = 0; k < 3; k++) {
             for (int i = 0; i < METER_N; i++) {
@@ -543,11 +594,16 @@ static void draw_lcd(const gb_state_t *st) {
                 rectu(x - 3.2f, row[k].top, x + 3.2f, row[k].top + row[k].h, tone(i < row[k].lit));
             }
             text(30, row[k].ly, row[k].nm, true, 15, 0);
-            if (k > 0) text(334, row[k].ly, "MAX", true, 15, 2);
+            if (k == 1) text(334, row[k].ly, "MAX", true, 15, 2);
         }
         static const struct { int bar; const char *s; } sc[] = {{5, "3"}, {10, "5"}, {15, "7"}, {20, "9"}};
 
         for (int i = 0; i < 4; i++) text(32 + sc[i].bar * 10.4f, 84, sc[i].s, true, 15, 1);
+        /* the SWR's scale, 1 to 3, with the 2.0 mark halfway and its warning over it */
+        text(32, 172, "1", true, 15, 1);
+        text(32 + 14 * 10.4f, 172, "2.0", st->swr10 >= 20, 15, 1);
+        text(334, 172, "3", true, 15, 2);
+        if (st->swr10 >= 20) text(150, 172, "HIGH!", true, 15, 1);
         text(334, 84, "+30dB", true, 15, 2);
     }
 
@@ -581,10 +637,13 @@ static void draw_lcd(const gb_state_t *st) {
     text(92, 258, "BT", false, 17, 0);
     text(130, 258, "PA", st->ind & 1 << GI_ATU, 17, 0);
     text(170, 258, "SCAN", st->flags & GF_SCAN, 17, 0);
-    text(226, 258, "DW", st->flags & GF_SPLIT, 17, 0);
+    text(226, 258, "DW", st->dw, 17, 0);
     text(266, 258, st->flags & GF_VFOB ? "VFO B" : "VFO A", true, 17, 0);
     text(352, 258, "EMG", st->emg, 17, 0);
-    text(412, 258, "RGR", st->roger, 17, 0);
+    if (st->roger) snprintf(s, sizeof(s), "RGR%d", st->roger);
+    else snprintf(s, sizeof(s), "RGR");
+    text(412, 258, s, st->roger, 17, 0);
+    text(492, 258, "SCOPE", st->scopeon, 17, 0);
 }
 
 /* The scope: a bar for each channel scanned, the level heard there, fading, the one being looked at marked */
@@ -613,7 +672,7 @@ static void draw_scope(const gb_state_t *st) {
             continue;
         }
         int        h = 5 + st->scope[i] * (y2 - y1 - 8) / 40;
-        lv_color_t c = i == st->scope_cur ? ink() : lv_color_mix(ink(), lv_color_hex(theme_georgie_glass(st->color)), 170);
+        lv_color_t c = i == st->scope_cur ? ink() : lv_color_mix(ink(), bgc(), 170);
         lv_area_t  b = {ox + x1 + (int)(i * w), oy + y2 - h, ox + x1 + (int)((i + 1) * w) - (w > 4 ? 2 : 0), oy + y2};
 
         lv_draw_rect_dsc_init(&dsc);
@@ -628,8 +687,17 @@ static void draw_info(const gb_state_t *st) {
     bool sc = st->scope_n > 0;
     int  y  = sc ? 440 : 412, size = sc ? 24 : 40;
 
+    /* the power: LO MED HI over its digits, the set one lit, the rest the faint print of the glass */
     snprintf(s, sizeof(s), "%d.%dW", st->pwr10 / 10, st->pwr10 % 10);
-    text(24, y, s, true, size, 0);
+    if (sc) {
+        text14(24, 421, s, 1.0f, 2);
+        text(108, 436, st->pwrlv == 0 ? "LO" : st->pwrlv == 1 ? "MED" : "HI", true, 17, 0);
+    } else {
+        text(24, 374, "LO", st->pwrlv == 0, 20, 0);
+        text(64, 374, "MED", st->pwrlv == 1, 20, 0);
+        text(126, 374, "HI", st->pwrlv == 2, 20, 0);
+        text14(24, 382, s, 2.0f, 3);
+    }
     snprintf(s, sizeof(s), "%02d:%02dZ", st->minute / 60, st->minute % 60);
     text(776, y, s, true, size, 2);
     if (st->call[0]) text(400, y, st->call, true, size, 1);
@@ -643,7 +711,7 @@ static void draw_overlay(const gb_state_t *st) {
     lv_area_t          a = {ox + x1, oy + y1, ox + x2, oy + y2};
 
     lv_draw_rect_dsc_init(&dsc);
-    dsc.bg_color     = lv_color_hex(theme_georgie_glass(st->color));
+    dsc.bg_color     = bgc();
     dsc.border_color = ink();
     dsc.border_width = 4;
     dsc.radius       = 8;
@@ -767,27 +835,31 @@ static void asc_run(const gb_state_t *st) {
     if (u != param_i_get(cfg_squelch)) param_i_set(cfg_squelch, u);
 }
 
-/* ---- the channels locked out of the scan, kept for each band: 20 hex digits (80 channels), channel i on bit i % 4 of digit i / 4 ---- */
+/* ---- the channels locked out of the scan, kept for each band: a "g" then 20 hex digits (80 channels) for each band, channel i
+ * on bit i % 4 of digit i / 4. The "g" keeps the database (a column of INTEGER affinity) from taking the digits for a number
+ * and dropping the zeros ---- */
 #define LOCK_DIGITS 20
+#define LOCK_LEN    (1 + LOCK_DIGITS * BANDS)
 
 static bool lock_get(int band, int i) {
-    char buf[LOCK_DIGITS * BANDS + 2] = "";
-    int  k = band * LOCK_DIGITS + i / 4;
+    char buf[LOCK_LEN + 2] = "";
+    int  k = 1 + band * LOCK_DIGITS + i / 4;
 
     param_t_get(cfg_gb_lock, buf, sizeof(buf));
-    if (i < 0 || i >= LOCK_DIGITS * 4 || k >= (int)strlen(buf)) return false;
+    if (buf[0] != 'g' || i < 0 || i >= LOCK_DIGITS * 4 || k >= (int)strlen(buf)) return false;
     int d = buf[k] <= '9' ? buf[k] - '0' : buf[k] - 'a' + 10;
 
     return d >> (i % 4) & 1;
 }
 
 static void lock_set(int band, int i, bool on) {
-    char buf[LOCK_DIGITS * BANDS + 2] = "";
-    int  k = band * LOCK_DIGITS + i / 4;
+    char buf[LOCK_LEN + 2] = "";
+    int  k = 1 + band * LOCK_DIGITS + i / 4;
 
     if (i < 0 || i >= LOCK_DIGITS * 4) return;
     param_t_get(cfg_gb_lock, buf, sizeof(buf));
-    for (int n = (int)strlen(buf); n < LOCK_DIGITS * BANDS; n++) buf[n] = '0', buf[n + 1] = 0;
+    if (buf[0] != 'g') strcpy(buf, "g");
+    for (int n = (int)strlen(buf); n < LOCK_LEN; n++) buf[n] = '0', buf[n + 1] = 0;
     int d = buf[k] <= '9' ? buf[k] - '0' : buf[k] - 'a' + 10;
 
     d       = on ? d | 1 << (i % 4) : d & ~(1 << (i % 4));
@@ -852,6 +924,185 @@ static void scan_timer_cb(lv_timer_t *t) {
     radio_set_scan_mute(scan_state() == SCAN_SEEKING);
 }
 
+/* ---- dual watch and scope: the home channel (or the two) kept, the others looked at in between, muted ----
+ * DW alone: the two channels turn about, the radio stays where it hears a signal until it has gone for the hang.
+ * SCOPE: the home channel (or the DW pair) is where the radio sits; every other channel of the band is tuned for the two
+ * frames the meter needs, its level goes on the scope, and back home. A signal on a watched channel holds the radio there
+ * (the scope stops) until it has gone for the hang. The meter's frame rate limits how fast the band is swept. */
+enum { W_OFF, W_DW, W_SCOPE };
+enum { WP_HOME, WP_VISIT, WP_HOLD };
+
+static int       wmode, wphase, wn, wband, whome, wvisit, wnext, wtoggle;
+static int32_t   wtuned;
+static uint32_t  wtuned_seq, wseq;
+static int64_t   wat, wquiet_at;
+static float     wfloor[BANDS_CH_MAX];
+static bool      wfloor_ok[BANDS_CH_MAX];
+static lv_timer_t *watch_timer;
+
+static int watch_mode(void) { return wmode; }
+static int watch_n(void)    { return wn; }
+static int watch_cur(void)  { return wphase == WP_VISIT ? wvisit : whome; }
+
+static void watch_tune(int i) {
+    int32_t f = band_base(wband, i + 1);
+
+    if (!f) return;
+    band_keep_tune(f);
+    cparam_i_set(cfg_fg_freq, f);
+    wtuned     = f;
+    wtuned_seq = meter_seq();
+}
+
+static int dw_chan(int which) {
+    int c = param_i_get(which ? cfg_gb_dwb : cfg_gb_dwa);
+
+    return c > wn ? wn : c;
+}
+
+static int dwell_ms(void) {
+    static const int ms[4] = {0, 400, 150, 40};
+
+    return ms[LV_CLAMP(1, param_i_get(cfg_gb_spd), 3)];
+}
+
+static void watch_stop(void) {
+    if (wmode) radio_set_scan_mute(false);
+    wmode = W_OFF;
+    if (cfg_gb_dw) param_i_set(cfg_gb_dw, 0);
+    if (cfg_gb_scope) param_i_set(cfg_gb_scope, 0);
+}
+
+static void watch_home_set(void) {
+    if (param_i_get(cfg_gb_dw)) whome = dw_chan(wtoggle) - 1;
+    watch_tune(whome);
+}
+
+static void watch_timer_cb(lv_timer_t *t) {
+    int64_t now = mono_ms();
+    bool    dw  = param_i_get(cfg_gb_dw) != 0, sc = param_i_get(cfg_gb_scope) != 0;
+    int     want = sc ? W_SCOPE : dw ? W_DW : W_OFF;
+
+    if (want != wmode) {
+        if (want && scan_state() != SCAN_STOPPED) {
+            say("Watch: stop the scan first");
+            param_i_set(cfg_gb_dw, 0);
+            param_i_set(cfg_gb_scope, 0);
+            return;
+        }
+        radio_set_scan_mute(false);
+        wmode = want;
+        if (!wmode) return;
+        wband = param_i_get(cfg_gb_band);
+        wn    = cb_channels(band_plan(wband));
+        if (wn <= 0 || wn > BANDS_CH_MAX) {
+            watch_stop();
+            return;
+        }
+        int ch = band_channel(wband, cparam_i_get(cfg_fg_freq));
+
+        emg   = 0;
+        whome = ch > 0 ? ch - 1 : 0;
+        wnext = 0;
+        wtoggle = 0;
+        memset(wfloor_ok, 0, sizeof(wfloor_ok));
+        wphase = WP_HOME;
+        wat    = now;
+        watch_home_set();
+    }
+    if (!wmode) return;
+    if (param_i_get(cfg_gb_band) != wband) {      /* the band was changed: start again on it */
+        wmode = W_OFF;
+        return;
+    }
+    if (radio_get_state() != RADIO_RX) {          /* on the air: home, and wait */
+        if (wphase == WP_VISIT) {
+            wphase = WP_HOME;
+            watch_tune(whome);
+        }
+        radio_set_scan_mute(false);
+        wat = now + 300;
+        return;
+    }
+    if (wtuned && cparam_i_get(cfg_fg_freq) != wtuned) {   /* tuned by hand: that is home now, hold there for the hang */
+        int ch = band_channel(wband, cparam_i_get(cfg_fg_freq));
+
+        if (ch > 0) whome = ch - 1;
+        wtuned    = cparam_i_get(cfg_fg_freq);
+        wtuned_seq = meter_seq();
+        wphase    = WP_HOLD;
+        wquiet_at = now;
+        radio_set_scan_mute(false);
+        return;
+    }
+    uint32_t seq = meter_seq();
+    bool     fresh = seq != wseq && seq - wtuned_seq >= 2;
+
+    if (!fresh && wphase != WP_HOLD) return;
+    if (fresh) wseq = seq;
+    float db = meter_get_db();
+    float v  = LV_CLAMP(0, (db + 121.0f) / 90.0f, 1);
+
+    switch (wphase) {
+    case WP_VISIT:
+        if (!fresh) return;
+        if (v > lvl[wvisit]) lvl[wvisit] = v;
+        else lvl[wvisit] = lvl[wvisit] * 0.5f + v * 0.5f;
+        wphase = WP_HOME;
+        watch_tune(whome);
+        break;
+    case WP_HOME: {
+        if (!fresh) return;
+        lvl[whome] = v;
+        bool active = wfloor_ok[whome] && db > wfloor[whome] + 9.0f;
+
+        if (!wfloor_ok[whome]) {
+            wfloor[whome]    = db;
+            wfloor_ok[whome] = true;
+        } else if (!active) {
+            wfloor[whome] += (db - wfloor[whome]) * 0.1f;
+        }
+        if (active) {                          /* heard: stay, and listen */
+            wphase    = WP_HOLD;
+            wquiet_at = now;
+            radio_set_scan_mute(false);
+            break;
+        }
+        if (now < wat) break;
+        if (wmode == W_DW && dw) {             /* the other of the pair, or on to the scope's sweep */
+            wtoggle ^= 1;
+            whome = dw_chan(wtoggle) - 1;
+        }
+        wat = now + dwell_ms();
+        if (wmode == W_SCOPE) {
+            int guard = 0;
+
+            do {
+                wnext = (wnext + 1) % wn;
+            } while ((wnext == dw_chan(0) - 1 || (dw && wnext == dw_chan(1) - 1) || wnext == whome) && ++guard < wn);
+            wvisit = wnext;
+            wphase = WP_VISIT;
+            radio_set_scan_mute(true);
+            watch_tune(wvisit);
+        } else {
+            radio_set_scan_mute(true);
+            watch_tune(whome);
+        }
+        break;
+    }
+    case WP_HOLD:
+        if (fresh) {
+            if (wfloor_ok[whome] && db > wfloor[whome] + 6.0f) wquiet_at = now;
+            lvl[whome] = v;
+        }
+        if (now - wquiet_at >= param_i_get(cfg_gb_hang) * 1000) {
+            wphase = WP_HOME;
+            wat    = now;
+        }
+        break;
+    }
+}
+
 static void scan_end(void) {
     if (scan_mine) {
         scan_stop();
@@ -871,7 +1122,9 @@ static void poll_cb(lv_timer_t *t) {
                    (uint32_t)(param_i_get(cfg_nr) != 0) << 5 | (uint32_t)(param_i_get(cfg_vox_on) != 0) << 6 |
                    (uint32_t)param_i_get(cfg_gb_roger) << 7 | (uint32_t)param_i_get(cfg_gb_hang) << 8 |
                    (uint32_t)georgie_scan_running() << 12 | (uint32_t)georgie_scan_paused() << 13 |
-                   (uint32_t)georgie_scan_locked_count() << 14;
+                   (uint32_t)georgie_scan_locked_count() << 14 | (uint32_t)param_i_get(cfg_gb_neg) << 20 |
+                   (uint32_t)param_i_get(cfg_gb_dw) << 21 | (uint32_t)param_i_get(cfg_gb_scope) << 22 |
+                   (uint32_t)param_i_get(cfg_gb_spd) << 23 | (uint32_t)georgie_pwr_level() << 25;
 
     if (sig != last_sig) {
         last_sig = sig;
@@ -881,7 +1134,7 @@ static void poll_cb(lv_timer_t *t) {
     if_shift_run(&st);
     asc_run(&st);
     if (memcmp(&st, &shown, sizeof(st))) {
-        if (st.color != shown.color) lv_obj_set_style_bg_color(panel, lv_color_hex(theme_georgie_glass(st.color)), 0);
+        if (st.color != shown.color || st.neg != shown.neg) lv_obj_set_style_bg_color(panel, lv_color_hex(bg_hex(st.color, st.neg)), 0);
         shown = st;
         lv_obj_invalidate(panel);
     }
@@ -893,6 +1146,9 @@ static void delete_cb(lv_event_t *e) {
     scan_timer = NULL;
     lv_timer_del(roger_timer);
     roger_timer = NULL;
+    watch_stop();
+    lv_timer_del(watch_timer);
+    watch_timer = NULL;
     if (if_on) param_i_set(cfg_band_if_shift, if_saved);
     if_on = false;
     asc_release();
@@ -907,7 +1163,7 @@ lv_obj_t *georgie_panel_init(lv_obj_t *parent, lv_coord_t height) {
     lv_obj_set_pos(panel, 0, 0);
     lv_obj_set_size(panel, 800, height);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(glass_hex()), 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(bg_hex(georgie_color(), cfg_gb_neg && param_i_get(cfg_gb_neg))), 0);
     lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(panel, draw_cb, LV_EVENT_DRAW_MAIN_END, NULL);
     lv_obj_add_event_cb(panel, delete_cb, LV_EVENT_DELETE, NULL);
@@ -920,6 +1176,7 @@ lv_obj_t *georgie_panel_init(lv_obj_t *parent, lv_coord_t height) {
     read_state(&shown);
     timer      = lv_timer_create(poll_cb, 100, NULL);
     scan_timer = lv_timer_create(scan_timer_cb, 50, NULL);
+    watch_timer = lv_timer_create(watch_timer_cb, 20, NULL);
     roger_timer = lv_timer_create(roger_timer_cb, 20, NULL);
     return panel;
 }
@@ -952,6 +1209,11 @@ static void theme_again(void *arg) {
 static const char *const asc_name[4] = {"ASC off", "ASC LO", "ASC MED", "ASC HI"};
 static const char *const color_name[7] = {"Orange", "Yellow", "Ice", "Green", "Blue", "Aqua", "Magenta"};
 
+void georgie_mfk_select(int which) {
+    if (which == GM_DIM_SEL) gb_mfk = GM_DIM;
+    say("Dimmer: turn");
+}
+
 bool georgie_mfk(int dir) {
     char s[40];
 
@@ -962,7 +1224,9 @@ bool georgie_mfk(int dir) {
         if (next == GM_CLAR && !mode_ssb(cparam_i_get(cfg_cur_mode))) next = GM_ASC;   /* the clarifier is for SSB */
         gb_mfk = next;
         static const char *const msg[GM_STATES] = {"MFK: normal", "Band: turn for A to F, N", "Colour: turn",
-                                                    "Clarifier: turn", "ASC: turn for OFF LO MED HI", "Scan hang: turn"};
+                                                    "Clarifier: turn", "ASC: turn for OFF LO MED HI", "Scan hang: turn",
+                                                    "Watch A: turn for its channel", "Watch B: turn for its channel",
+                                                    "Scope speed: turn", "Dimmer: turn"};
         say(msg[gb_mfk]);
         return true;
     }
@@ -1001,6 +1265,34 @@ bool georgie_mfk(int dir) {
             param_i_set(cfg_gb_hang, h);
             if (scan_mine) scan_config(250, h * 1000, SCAN_AUTO, 10.0f);
             snprintf(s, sizeof(s), "Scan hang %d s", h);
+            say(s);
+            return true;
+        }
+        case GM_DWA:
+        case GM_DWB: {
+            ParamInt *pp = gb_mfk == GM_DWA ? cfg_gb_dwa : cfg_gb_dwb;
+            int       n  = cb_channels(band_plan(param_i_get(cfg_gb_band)));
+            int       c  = param_i_get(pp) + (dir > 0 ? 1 : -1);
+
+            if (n < 1) n = 40;
+            c = c > n ? 1 : c < 1 ? n : c;
+            param_i_set(pp, c);
+            snprintf(s, sizeof(s), "Watch %c: channel %d", gb_mfk == GM_DWA ? 'A' : 'B', c);
+            say(s);
+            return true;
+        }
+        case GM_SPD: {
+            int v = LV_CLAMP(1, param_i_get(cfg_gb_spd) + (dir > 0 ? 1 : -1), 3);
+
+            param_i_set(cfg_gb_spd, v);
+            say(v == 1 ? "Scope speed LO" : v == 2 ? "Scope speed MED" : "Scope speed HI");
+            return true;
+        }
+        case GM_DIM: {
+            int16_t b = screen_bright_turn(params.brightness_normal, dir > 0 ? 1 : -1);
+
+            backlight_set_normal(b);
+            snprintf(s, sizeof(s), "Brightness %d", b);
             say(s);
             return true;
         }
@@ -1284,34 +1576,59 @@ void georgie_vol(int dir) {
     }
 }
 
-/* ---- the roger beep: a K, 650 Hz, 12 wpm. When a transmission with the microphone ends the radio keys again for the
- * K the way the Voice Messages app sends its audio (radio_set_modem, audio_play): a short turn-round, then the beep ---- */
-static void roger_fill(int16_t *buf, int from, int n, float amp) {
-    const int unit = AUDIO_PLAY_RATE * ROGER_UNIT_MS / 1000, ramp = AUDIO_PLAY_RATE * 5 / 1000;
-    /* dah, gap, dit, gap, dah: on from-to, in units */
+/* ---- the roger beep. When a transmission with the microphone ends the radio keys again for the beep the way the Voice
+ * Messages app sends its audio (radio_set_modem, audio_play): a short turn-round, then the beep. BEEP 1 a K, 650 Hz, 15 wpm;
+ * BEEP 2 one beep, 800 Hz; BEEP 3 two rising chirps, a hail ---- */
+#define ROGER_K_UNIT_MS 80      /* 15 wpm: 1200 / 15 */
+
+static int roger_len(int kind) {            /* samples */
+    int ms = kind == 1 ? 9 * ROGER_K_UNIT_MS : kind == 2 ? 220 : 290;
+
+    return AUDIO_PLAY_RATE * ms / 1000;
+}
+
+/* A sweep from f0 to f1 over d samples, started at sample a: its phase and 5 ms edges */
+static float roger_sweep(int t, int a, int d, float f0, float f1, float amp) {
+    const int ramp = AUDIO_PLAY_RATE * 5 / 1000;
+
+    if (t < a || t >= a + d) return 0;
+    float x  = (float)(t - a) / AUDIO_PLAY_RATE, dur = (float)d / AUDIO_PLAY_RATE;
+    float ph = 2.0f * (float)M_PI * (f0 * x + (f1 - f0) * x * x / (2.0f * dur));
+    int   e  = t - a < a + d - 1 - t ? t - a : a + d - 1 - t;
+    float g  = e < ramp ? 0.5f * (1.0f - cosf((float)M_PI * e / ramp)) : 1.0f;
+
+    return amp * g * sinf(ph);
+}
+
+static void roger_fill(int16_t *buf, int from, int n, float amp, int kind) {
+    const int unit = AUDIO_PLAY_RATE * ROGER_K_UNIT_MS / 1000;
+    /* the K: dah, gap, dit, gap, dah, as on from-to in units */
     static const int on[3][2] = {{0, 3}, {4, 5}, {6, 9}};
 
     for (int i = 0; i < n; i++) {
         int   t = from + i;
-        float e = 0;
+        float v = 0;
 
-        for (int k = 0; k < 3; k++) {
-            int a = on[k][0] * unit, b = on[k][1] * unit;
+        if (kind == 1) {
+            for (int k = 0; k < 3; k++) {
+                int a = on[k][0] * unit, b = on[k][1] * unit;
 
-            if (t >= a && t < b) {
-                int   d = t - a < b - 1 - t ? t - a : b - 1 - t;
-                float x = d < ramp ? (float)d / ramp : 1.0f;
-
-                e = 0.5f * (1.0f - cosf((float)M_PI * x));
+                v += roger_sweep(t, a, b - a, ROGER_HZ, ROGER_HZ, amp);
             }
+        } else if (kind == 2) {
+            v = roger_sweep(t, 0, roger_len(2), 800, 800, amp);
+        } else {
+            int d1 = AUDIO_PLAY_RATE * 110 / 1000, g = AUDIO_PLAY_RATE * 40 / 1000, d2 = AUDIO_PLAY_RATE * 140 / 1000;
+
+            v = roger_sweep(t, 0, d1, 900, 1800, amp) + roger_sweep(t, d1 + g, d2, 1300, 2700, amp);
         }
-        buf[i] = (int16_t)lroundf(amp * e * sinf(2.0f * (float)M_PI * ROGER_HZ * t / AUDIO_PLAY_RATE));
+        buf[i] = (int16_t)lroundf(v);
     }
 }
 
 static void *roger_thread(void *arg) {
     (void)arg;
-    const int total = 9 * (AUDIO_PLAY_RATE * ROGER_UNIT_MS / 1000), chunk = AUDIO_PLAY_RATE / 50;
+    const int kind = param_i_get(cfg_gb_roger), total = roger_len(kind), chunk = AUDIO_PLAY_RATE / 50;
     int16_t   buf[AUDIO_PLAY_RATE / 50];
     float     amp = ROGER_AMP * powf(10.0f, (float)param_i_get(cfg_voice_msg_gain) / 20.0f);
 
@@ -1323,7 +1640,7 @@ static void *roger_thread(void *arg) {
             for (int t = 0; t < total && !radio_get_ptt(); t += chunk) {
                 int n = total - t < chunk ? total - t : chunk;
 
-                roger_fill(buf, t, n, amp);
+                roger_fill(buf, t, n, amp, kind);
                 audio_play(buf, (size_t)n);
             }
             if (radio_get_ptt()) audio_play_flush();     /* keyed again meanwhile: the rest dropped */
@@ -1356,4 +1673,102 @@ static void roger_timer_cb(lv_timer_t *t) {
         else roger_busy = false;
     }
     tx_prev = tx;
+}
+
+/* ---- the buttons' side: the beep, the power, the negative screen, the dual watch and the scope ---- */
+void georgie_beep_cycle(void) {
+    int v = (param_i_get(cfg_gb_roger) + 1) % 4;       /* BEEP 1, BEEP 2, BEEP 3, OFF: 1 2 3 0 */
+
+    param_i_set(cfg_gb_roger, v);
+    say(v ? (v == 1 ? "Beep 1: K, 15 wpm" : v == 2 ? "Beep 2: 800 Hz" : "Beep 3: hail") : "Beep off");
+}
+
+int georgie_beep(void) {
+    return param_i_get(cfg_gb_roger);
+}
+
+void georgie_pwr_cycle(void) {
+    static const float w[3] = {1.0f, 4.0f, 10.0f};
+    float              cur  = param_f_get(cfg_pwr);
+    int                lv   = cur <= 2.5f ? 0 : cur <= 6.5f ? 1 : 2;
+
+    lv = (lv + 1) % 3;
+    cfg_pwr_set(w[lv]);
+    say(lv == 0 ? "Power LO: 1 W" : lv == 1 ? "Power MED: 4 W" : "Power HI: 10 W");
+}
+
+int georgie_pwr_level(void) {
+    float cur = param_f_get(cfg_pwr);
+
+    return cur <= 2.5f ? 0 : cur <= 6.5f ? 1 : 2;
+}
+
+void georgie_neg_toggle(void) {
+    param_i_set(cfg_gb_neg, !param_i_get(cfg_gb_neg));
+    say(param_i_get(cfg_gb_neg) ? "Negative screen" : "Positive screen");
+}
+
+bool georgie_neg(void) {
+    return param_i_get(cfg_gb_neg) != 0;
+}
+
+void georgie_dw_toggle(void) {
+    if (!param_i_get(cfg_gb_dw)) {
+        if (scan_state() != SCAN_STOPPED) {
+            say("Dual watch: stop the scan first");
+            return;
+        }
+        if (param_i_get(cfg_gb_dwa) == param_i_get(cfg_gb_dwb)) {
+            say("Dual watch: set two different channels");
+            return;
+        }
+    }
+    param_i_set(cfg_gb_dw, !param_i_get(cfg_gb_dw));
+    char s[40];
+
+    snprintf(s, sizeof(s), param_i_get(cfg_gb_dw) ? "Dual watch on: %d and %d" : "Dual watch off", param_i_get(cfg_gb_dwa),
+             param_i_get(cfg_gb_dwb));
+    say(s);
+}
+
+/* A or B: the channel the radio is on becomes that one of the pair */
+void georgie_dw_set(int which) {
+    int ch = band_channel(param_i_get(cfg_gb_band), cparam_i_get(cfg_fg_freq));
+    char s[40];
+
+    if (ch < 1) {
+        say("Watch: tune a channel first");
+        return;
+    }
+    param_i_set(which ? cfg_gb_dwb : cfg_gb_dwa, ch);
+    snprintf(s, sizeof(s), "Watch %c is channel %d", which ? 'B' : 'A', ch);
+    say(s);
+}
+
+void georgie_scope_toggle(void) {
+    if (!param_i_get(cfg_gb_scope) && scan_state() != SCAN_STOPPED) {
+        say("Scope: stop the scan first");
+        return;
+    }
+    param_i_set(cfg_gb_scope, !param_i_get(cfg_gb_scope));
+    say(param_i_get(cfg_gb_scope) ? "Scope on: this channel kept, the others sampled" : "Scope off");
+}
+
+void georgie_spd_cycle(void) {
+    int v = param_i_get(cfg_gb_spd) % 3 + 1;
+
+    param_i_set(cfg_gb_spd, v);
+    say(v == 1 ? "Scope speed LO" : v == 2 ? "Scope speed MED" : "Scope speed HI");
+}
+
+int georgie_spd(void) {
+    return param_i_get(cfg_gb_spd);
+}
+
+bool georgie_dw(void) {
+    return param_i_get(cfg_gb_dw) != 0;
+}
+
+bool georgie_scope(void) {
+    return param_i_get(cfg_gb_scope) != 0;
 }

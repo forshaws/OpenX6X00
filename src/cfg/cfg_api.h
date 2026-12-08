@@ -135,7 +135,13 @@ extern ParamInt         *cfg_gb_color;           // p_gb_color: Georgie Boy back
 extern ParamInt         *cfg_gb_band;            // p_gb_band: Georgie Boy band letter A..F (0..5)
 extern ParamInt         *cfg_gb_asc;             // p_gb_asc: Georgie Boy automatic squelch, 0 off, 1 LO, 2 MED, 3 HI
 extern ParamInt         *cfg_gb_trim;            // p_gb_trim: ASC trim, dB
-extern ParamInt         *cfg_gb_roger;           // p_gb_roger: Georgie Boy roger beep
+extern ParamInt         *cfg_gb_roger;           // p_gb_roger: Georgie Boy roger beep, 0 off, 1 K, 2 beep, 3 chirp
+extern ParamInt         *cfg_gb_dw;              // p_gb_dw: Georgie Boy dual watch
+extern ParamInt         *cfg_gb_dwa;             // p_gb_dwa: its first channel
+extern ParamInt         *cfg_gb_dwb;             // p_gb_dwb: its second channel
+extern ParamInt         *cfg_gb_scope;           // p_gb_scope: Georgie Boy scope mode
+extern ParamInt         *cfg_gb_spd;             // p_gb_spd: its speed, 1 to 3
+extern ParamInt         *cfg_gb_neg;             // p_gb_neg: Georgie Boy negative screen
 extern ParamInt         *cfg_gb_hang;            // p_gb_hang: Georgie Boy scan hang time, s
 extern ParamText        *cfg_gb_lock;            // p_gb_lock: Georgie Boy scan lockouts
 

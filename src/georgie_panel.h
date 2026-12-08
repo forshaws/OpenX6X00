@@ -7,6 +7,7 @@
 #pragma once
 
 #include "lvgl/lvgl.h"
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +47,21 @@ int  georgie_scan_hang(void);
  * over the display for a few seconds */
 void georgie_vol(int dir);
 void georgie_vol_press(void);
+#define GM_DIM_SEL 1
+void georgie_mfk_select(int which);            /* the MFK on its dimmer step */
+void georgie_beep_cycle(void);                 /* BEEP 1, 2, 3, OFF */
+int  georgie_beep(void);                       /* 0 off, 1..3 */
+void georgie_pwr_cycle(void);                  /* LO 1 W, MED 4 W, HI 10 W */
+int  georgie_pwr_level(void);                  /* 0..2 */
+void georgie_neg_toggle(void);                 /* the negative screen */
+bool georgie_neg(void);
+void georgie_dw_toggle(void);                  /* dual watch */
+void georgie_dw_set(int which);                /* 0 A, 1 B: the channel the radio is on */
+bool georgie_dw(void);
+void georgie_scope_toggle(void);
+bool georgie_scope(void);
+void georgie_spd_cycle(void);
+int  georgie_spd(void);
 
 /* The main knob turned diff detents at old (screen_main.c): the channel steps of the chosen band, true when it did
  * that (false when the radio is not on the 27 MHz channels: the knob tunes as it does) */

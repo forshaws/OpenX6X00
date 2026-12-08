@@ -747,13 +747,28 @@ class SettingsManager {
     // ASC trim, dB over the level the ASC sets (the squelch turned, VOL pressed to SQ, while the ASC is on)
     Parameter<int32_t> p_gb_trim{"gb_trim", 0, -10, 20,
         StorageType::GLOBAL, pending_writes_, &global_params_};
-    // Roger beep (a K, 650 Hz, 12 wpm) at the end of a transmission
-    Parameter<int32_t> p_gb_roger{"gb_roger", 0, 0, 1,
+    // Roger beep at the end of a transmission: 0 off, 1 a K (650 Hz, 15 wpm), 2 a beep (800 Hz), 3 a rising chirp
+    Parameter<int32_t> p_gb_roger{"gb_roger", 0, 0, 3,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    // Dual watch on, and its two channels (1 to 80)
+    Parameter<int32_t> p_gb_dw{"gb_dw", 0, 0, 1,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    Parameter<int32_t> p_gb_dwa{"gb_dwa", 9, 1, 80,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    Parameter<int32_t> p_gb_dwb{"gb_dwb", 19, 1, 80,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    // Scope mode on (the watched channel or channels kept, the others sampled), and how fast: 1 LO, 2 MED, 3 HI
+    Parameter<int32_t> p_gb_scope{"gb_scope", 0, 0, 1,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    Parameter<int32_t> p_gb_spd{"gb_spd", 2, 1, 3,
+        StorageType::GLOBAL, pending_writes_, &global_params_};
+    // The negative screen: the colour on black
+    Parameter<int32_t> p_gb_neg{"gb_neg", 0, 0, 1,
         StorageType::GLOBAL, pending_writes_, &global_params_};
     // Scan hang time, seconds
     Parameter<int32_t> p_gb_hang{"gb_hang", 3, 1, 10,
         StorageType::GLOBAL, pending_writes_, &global_params_};
-    // Channels locked out of the scan: twenty hex digits (80 channels) for each of the seven bands
+    // Channels locked out of the scan: a "g", then twenty hex digits (80 channels) for each of the seven bands
     Parameter<std::string> p_gb_lock{"gb_lock", "", gb_lock_validate,
         StorageType::GLOBAL, pending_writes_, {}, &global_params_};
     // CW tune and WPM (Settings > Display > MAIN SCREEN, live, #308): in CW the CW Tuner's bars and the decoder's
