@@ -780,6 +780,8 @@ static void if_shift_run(const gb_state_t *st) {
     }
 }
 
+static bool watch_settling(void);
+
 static void asc_release(void) {
     if (asc_active) param_i_set(cfg_squelch, asc_saved);
     asc_active = false;
@@ -815,6 +817,35 @@ static void asc_run(const gb_state_t *st) {
         return;
     }
     if ((int32_t)(lv_tick_get() - asc_resume_at) < 0) return;     /* still before the resume */
+    if (watch_settling()) return;       /* the receiver is on another channel, or only just back: not this channel's level */
+
+    /* The dial moved (the channel knob, a memory, the watch): the noise level of the new channel, not the old one's */
+    static int32_t fl_f[4];
+    static float   fl_v[4];
+    static int     fl_n;
+    static int32_t last_f;
+    int32_t        cf = cparam_i_get(cfg_fg_freq);
+
+    if (cf != last_f) {
+        if (last_f && !isnan(asc_floor)) {
+            int k = 0;
+
+            while (k < 4 && fl_f[k] != last_f) k++;
+            if (k == 4) k = fl_n++ & 3;
+            fl_f[k] = last_f;
+            fl_v[k] = asc_floor;
+        }
+        int k = 0;
+
+        while (k < 4 && fl_f[k] != cf) k++;
+        asc_floor = k < 4 ? fl_v[k] : NAN;
+        asc_open  = false;
+        asc_above = false;
+        last_f    = cf;
+        asc_resume_at = lv_tick_get() + 150;
+        if (asc_active) param_i_set(cfg_squelch, BOARD_SQL_MAX);
+        return;
+    }
     float db = meter_get_db();
 
     if (isnan(db)) return;
@@ -988,11 +1019,14 @@ static void watch_tune(int i) {
 
 /* A look at another channel: the base's receiver only, the dial (the VFO's settings, the screen) stays where it is.
  * radio_set_freq holds the transmitter off the dial at 0 W while it is away; the way back lets it go */
-static void watch_visit(int i) {
-    int32_t fg = cparam_i_get(cfg_fg_freq);
-    int32_t f  = fg + band_base(wband, i + 1) - band_base(wband, whome + 1);
+static bool watch_settling(void) {
+    return wmode && (wphase == WP_VISIT || (int32_t)(meter_seq() - wtuned_seq) < 2);
+}
 
-    if (!band_base(wband, i + 1) || !band_base(wband, whome + 1)) return;
+static void watch_visit(int i) {
+    int32_t f = band_base(wband, i + 1);
+
+    if (!f) return;
     radio_set_freq(f);
     wtuned_seq = meter_seq();
 }
@@ -1034,12 +1068,9 @@ static void watch_home_set(void) {
 /* The squelch open on the home channel: the signal over the squelch's level (the ASC's own state while it rules), or well over the
  * channel's usual noise. Open, the scope looks no further until the channel has been quiet for the hang */
 static bool home_open(float db, bool floor_hit) {
+    (void)db;
     if (floor_hit) return true;
-    if (mon_on) return false;
-    if (param_i_get(cfg_gb_asc)) return asc_open;
-    int sq = param_i_get(cfg_squelch);
-
-    return sq > 0 && db >= ASC_DB_LO + (ASC_DB_HI - ASC_DB_LO) * sq / BOARD_SQL_MAX;
+    return !mon_on && param_i_get(cfg_gb_asc) && asc_open;
 }
 
 static void watch_timer_cb(lv_timer_t *t) {
@@ -1173,6 +1204,7 @@ static void watch_timer_cb(lv_timer_t *t) {
     case WP_HOLD:
         if (fresh) {
             if (home_open(db, wfloor_ok[whome] && db > wfloor[whome] + 6.0f)) wquiet_at = now;
+            if (wfloor_ok[whome]) wfloor[whome] += wfloor[whome] < db ? 0.01f : (db - wfloor[whome]) * 0.1f;   /* a lasting rise of the noise is the new floor, in time */
             lvl[whome] = v;
         }
         if (now - wquiet_at >= param_i_get(cfg_gb_hang) * 1000) {
@@ -1303,6 +1335,7 @@ bool georgie_mfk(int dir) {
     if (!dir) {
         int next = (gb_mfk + 1) % GM_STATES;
 
+        while (next == GM_DWA || next == GM_DWB) next = (next + 1) % GM_STATES;   /* the watch channels are set on the keys */
         if (gb_mfk == GM_COLOR) lv_async_call(theme_again, NULL);   /* the buttons and apps in the new colour */
         if (next == GM_CLAR && !mode_ssb(cparam_i_get(cfg_cur_mode))) next = GM_ASC;   /* the clarifier is for SSB */
         gb_mfk = next;
